@@ -17,8 +17,8 @@ competition:
 
 # 交易品种（新浪主力连续代码；crypto 时填 BTC-USDT-SWAP 等）
 #
-# symbols: all —— 展开成 config/contracts_cn.json 里全部 active 的品种（当前 71 个），
-# 也就是一个权限齐备的境内期货账户能下单、且还有活跃行情的全部品种。
+# symbols: all —— 展开成 config/contracts_cn.json 里全部标为 active 的品种；
+# 不是交易所最新品种全集，也不代表账户有下单权限。
 # **老装机请优先用这一行**：config/config.yaml 在 .gitignore 里，不会随仓库更新，
 # 改这一行比手抄七十一个代码省事，以后合约表增删品种也自动跟上。
 #
@@ -119,7 +119,7 @@ preopen_debate:
   max_output_tokens: 700      # 每个模型每轮的最大输出；一场完整辩论最多 8 次调用
 
 # 全品种赛前论证：动态刷新连续合约目录 → 实际行情/历史扫描 → 每个符合条件品种各自四模型两轮。
-# 只影响研究层；symbols、风险、持仓上限和自动下单范围保持不变。
+# 只影响研究层；不改变模拟交易的 symbols、风险参数或持仓上限。
 product_research:
   enabled: true
   candidate_batch_size: 8     # 仅调度窗口；后续批次继续，绝不是总覆盖上限

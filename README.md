@@ -1,9 +1,9 @@
 # 四模型期货竞赛 · Futures Model Arena
 
 > **English summary.** A local desktop app where several large language models trade futures **on paper** under
-> identical rules, market data and starting capital, so their decisions can be compared side by side. Every model is
-> called through the OpenAI Python SDK (`openai_compatible` provider), so any OpenAI model or OpenAI-compatible
-> endpoint can take a seat. The engine enforces hard risk limits (stop-loss required, margin checks, liquidation),
+> identical rules, market data and starting capital, so their decisions can be compared side by side. The default LLM seats use
+> the OpenAI Python SDK (`openai_compatible` provider). Choose an endpoint and model your API account supports.
+> The offline demo uses built-in rules, not model calls; the optional Jev seat uses its own interface. The engine enforces hard risk limits (stop-loss required, margin checks, liquidation),
 > records every prompt, response, token count and rejected action, and shows a live leaderboard, equity curves,
 > positions and decision logs. Market data: Chinese commodity futures (Sina public feed or CTP) or crypto perpetuals
 > (OKX / Binance public data). It never places real orders.
@@ -35,16 +35,20 @@
 ## 快速开始（Windows）
 
 ```powershell
-git clone https://github.com/orangenorth/futures-model-arena.git
-cd futures-model-arena
+git clone https://github.com/orangenorth/futures-model-arena-public.git
+cd futures-model-arena-public
 python -m venv .venv                               # Python 3.11+
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-copy config\config.example.yaml config\config.yaml # 编辑：填 API Key、选市场与品种
-.\.venv\Scripts\python.exe run.py                # 打开桌面窗口
+.\.venv\Scripts\python.exe run.py --config config/demo.yaml --accelerate
 ```
 
-**交易品种**：`symbols: all` 展开成合约表里全部 active 的品种（当前 71 个，即一个权限齐备的
-境内期货账户能下单且还有活跃行情的全部品种）；只想跑一部分就换成显式的代码列表，模板里给了
+演示使用合成行情与内置规则，不需要 API Key；首次安装依赖可能需要联网。它使用独立的 `data/demo.db`，
+不会写入常规模拟竞赛的默认数据库。要接入真实行情和模型 API（仍然只做模拟交易），另行执行
+`Copy-Item config\config.example.yaml config\config.yaml`（仅在目标不存在时），按需填写市场、品种和模型，再运行
+`.\.venv\Scripts\python.exe run.py`。行情可用不等于模型可用；模型 API 调用可能计费。
+
+**交易品种**：`symbols: all` 展开成当前 `config/contracts_cn.json` 中全部标为 `active` 的品种，
+不是交易所最新品种全集，也不代表账户有下单权限；只想跑一部分就换成显式的代码列表，模板里给了
 按交易所分组的现成名单。`config/config.yaml` 不随仓库更新，**老装机把 symbols 改成 all 这一行
 就能跟上合约表**。代价随品种数线性上升：71 个品种的行情快照约 7.4k token，四个模型每轮合计约
 30k 输入 token；行情请求量不跟着放大（报价批量、K 线按周期分档缓存）。
@@ -60,7 +64,7 @@ copy config\config.example.yaml config\config.yaml # 编辑：填 API Key、选�
 
 ### 让 OpenAI 模型参赛
 
-所有席位都通过官方 `openai` Python SDK 调用，因此 OpenAI 模型可以直接加入：在 `config/config.yaml` 里取消注释
+默认的四个 LLM 席位使用 `openai` Python SDK；离线规则与可选 Jev 不走这个接口。要接入 OpenAI 模型：在 `config/config.yaml` 里取消注释
 模板中的 `openai` 席位（`base_url: https://api.openai.com/v1`，Key 放环境变量 `OPENAI_API_KEY`），换成你账号可用的模型名即可。
 同一份行情快照、同一套风控和资金，排行榜上直接对比 OpenAI 模型与其他模型的决策质量、回撤和 token 消耗。
 
@@ -80,7 +84,8 @@ Kimi K3 使用 Kimi 开放平台 API Key 和 OpenAI 兼容的 Chat Completions �
 python scripts\check_llm.py deepseek        # 换成 qwen / kimi / glm，或不带参数检查全部
 ```
 
-它对该模型发一条最小请求，打印 Key 来源（脱敏）、`base_url`、`model` 和成功/失败原因。常见情况：401 → Key 填错或
+它会向配置的端点发出最小探测请求，可能产生费用。先用单个席位 ID，避免不带参数时检查所有席位。
+输出包含 Key 来源（脱敏）、`base_url`、`model` 和成功/失败原因。常见情况：401 → Key 填错或
 环境变量没设；402 → 该平台账户余额不足（DeepSeek 等需要先充值）；400 且提到 model → 模型名不对；
 "不支持 max_tokens 参数" → 给该交易员配上 `max_completion_tokens`（新版 OpenAI 系模型只认这个），调小上限没有用；超时 → 增大 `llm.timeout_sec`；
 "无法连接" → 网络/代理。Key 或余额类错误不会重试，也不影响其他三个模型。
@@ -176,6 +181,8 @@ python scripts/discover_contract_universe.py --out config/contracts_universe_cn.
 pip install -r requirements.txt
 python -m pytest -q
 ```
+
+提交前的 Ruff 正确性检查见 [docs/quality-checks.md](docs/quality-checks.md)。
 
 目录：`arena/`（config、db、market、exchange、engine、traders、server、desktop）、`web/`（看板）、`config/`、`tests/`、`docs/`、`scripts/`。
 
