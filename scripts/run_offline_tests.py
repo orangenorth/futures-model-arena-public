@@ -1,7 +1,8 @@
-"""Run the public regression suite with only loopback network access.
+"""Run the public regression suite with loopback-only outgoing Python sockets.
 
 This guard covers Python socket audit events, not subprocesses or native SDKs.
 Tests requiring CTP provider behavior must continue to supply FakeSdk.
+Intentional local test listeners can still bind a wildcard address.
 """
 
 from ipaddress import ip_address
@@ -34,13 +35,13 @@ def _is_local_host(host):
 
 
 def _block_external_sockets(event, args):
-    if event in ('socket.bind', 'socket.connect', 'socket.sendto'):
+    if event in ('socket.connect', 'socket.sendto'):
         connection, destination = args
         if connection.family not in (socket.AF_INET, socket.AF_INET6):
             return
         host = destination[0]
         if host in (None, '', b''):
-            raise PermissionError('Offline tests cannot use an unspecified host')
+            raise PermissionError('Offline tests cannot connect to an unspecified host')
     elif event in ('socket.getaddrinfo', 'socket.gethostbyaddr', 'socket.gethostbyname'):
         host = args[0]
     elif event == 'socket.getnameinfo':

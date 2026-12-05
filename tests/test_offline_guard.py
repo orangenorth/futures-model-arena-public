@@ -30,7 +30,6 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         for attempt in (
             lambda: socket.getaddrinfo('example.invalid', 443),
             lambda: tcp.connect(('192.0.2.1', 443)),
-            lambda: tcp.bind(('0.0.0.0', 0)),
             lambda: udp.sendto(b'test', ('192.0.2.1', 443)),
         ):
             try:
