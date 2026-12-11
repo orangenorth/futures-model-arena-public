@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -31,21 +33,36 @@ def main():
     p.add_argument("--out", default="results")
     p.add_argument("--competition", type=int, default=None, help="竞赛 id（默认进行中的竞赛，其次最近一场）")
     a = p.parse_args()
-    db = Database(a.db)
-    if a.competition is not None:
-        comp = next((c for c in db.list_competitions() if int(c["id"]) == a.competition), None)
-    else:
-        comp = db.active_competition() or (db.list_competitions() or [None])[0]
-    if not comp:
-        print("数据库中没有竞赛" if a.competition is None else f"数据库中没有竞赛 #{a.competition}")
-        return
+    source, out = Path(a.db), Path(a.out)
+    if not source.is_file():
+        p.error(f"找不到数据库文件 {source}")
+    for name in ("leaderboard.csv", "daily.csv", "trades.csv", "equity.csv"):
+        target = out / name
+        if target.exists() and target.samefile(source):
+            p.error(f"导出文件与源数据库重名 {target}")
+
+    try:
+        with closing(Database(source, read_only=True)) as db:
+            # Pin all four reports to one committed snapshot, even during a live run.
+            db.conn().execute("BEGIN")
+            if a.competition is not None:
+                comp = db.competition(a.competition)
+            else:
+                comp = db.active_competition() or (db.list_competitions() or [None])[0]
+            if not comp:
+                p.error("数据库中没有竞赛" if a.competition is None else f"数据库中没有竞赛 #{a.competition}")
+            export_csv(db, comp, out)
+    except sqlite3.Error as exc:
+        p.error(f"无法读取竞赛数据库 {source} ({exc})")
+
+
+def export_csv(db: Database, comp: dict, out: Path) -> None:
     cid = comp["id"]
     tz = competition_tz(comp)
 
     def fmt_ts(ts: float) -> str:
         return datetime.fromtimestamp(ts, tz).strftime("%Y-%m-%d %H:%M:%S")
 
-    out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     traders = db.traders(cid)
     accounts = db.load_accounts(cid)
