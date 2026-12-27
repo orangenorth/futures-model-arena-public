@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from pydantic_core import to_json
+from pydantic_core import SchemaSerializer, core_schema
 
 from ..admission import DEFAULT_LEDGER_FILE, load_ledger_projection
 from ..admission_source_policy import DEFAULT_SOURCE_POLICY_FILE, load_policy_or_none
@@ -63,20 +63,29 @@ class _EquityCache(threading.local):
         self.bodies[key] = body
 
 
+_EQUITY_ENCODER = SchemaSerializer(core_schema.typed_dict_schema({
+    "series": core_schema.typed_dict_field(core_schema.dict_schema(
+        core_schema.str_schema(), core_schema.list_schema(core_schema.list_schema(core_schema.float_schema()))
+    )),
+    "initial_cash": core_schema.typed_dict_field(core_schema.any_schema()),
+}))
+
+
 def _equity_body(series: dict, initial_cash: float) -> bytes:
     payload = {"series": series, "initial_cash": initial_cash}
     # Restrict the fast encoder to plain SQLite REAL pairs in Python's
     # fixed-point range. Keep the original encoding and error behavior for
     # unusual keys, legacy NULL/text cells, exponents and non-finite numbers.
-    if type(initial_cash) in (int, float) and 1e-4 <= abs(initial_cash) < 1e16 and all(
-        type(seat) is str and seat.isascii() and all(
-            type(ts) is float and type(eq) is float
-            and 1e-4 <= abs(ts) < 1e16 and 1e-4 <= abs(eq) < 1e16
-            for ts, eq in points
-        ) for seat, points in series.items()
-    ):
-        return to_json(payload)
-    return JSONResponse(payload).body
+    if type(initial_cash) not in (int, float) or not 1e-4 <= abs(initial_cash) < 1e16:
+        return JSONResponse(payload).body
+    for seat, points in series.items():
+        if type(seat) is not str or not seat.isascii():
+            return JSONResponse(payload).body
+        for ts, eq in points:
+            if not (type(ts) is float and type(eq) is float
+                    and 1e-4 <= abs(ts) < 1e16 and 1e-4 <= abs(eq) < 1e16):
+                return JSONResponse(payload).body
+    return _EQUITY_ENCODER.to_json(payload)
 
 
 CROSS_SITE_REFUSED = "跨站请求被拒绝：请在本机看板页面上操作"
