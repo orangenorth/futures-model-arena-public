@@ -286,6 +286,59 @@ def test_sample_positions_match_the_original_between_one_and_two_strides(db):
         assert chart["a"][-1][0] == 500
 
 
+def test_one_key_pass_detects_unequal_counts_and_truncation(db, monkeypatch):
+    monkeypatch.setattr("arena.db._EQUITY_KEY_LIMIT", 512)
+    db.add_equity(1, [point(s, i, i + j / 10)
+                      for i in range(516) for j, s in enumerate(("z", "a", "b"))])
+    conn = db.conn()
+    # Equal rowid offsets at both ends, unequal lengths inside. Seat z has
+    # more than the cap even though the reference seat fits in one pass.
+    conn.execute("DELETE FROM equity_snapshots WHERE trader_id='a' AND ts BETWEEN 2 AND 17")
+    conn.execute("DELETE FROM equity_snapshots WHERE trader_id='b' AND ts BETWEEN 18 AND 69")
+    for limit in (80, 97):
+        assert db.equity_series(1, max_points=limit) == reference(db, 1, 0, limit)
+    conn.execute("DELETE FROM equity_snapshots WHERE trader_id='z' AND ts BETWEEN 30 AND 37")
+    assert db.equity_series(1, max_points=80) == reference(db, 1, 0, 80)
+
+
+def test_long_seeks_share_positions_but_not_timestamps(db, monkeypatch):
+    monkeypatch.setattr("arena.db._EQUITY_GROUP_LIMIT", 512)
+    seats = ("z", "a", "b'b", "\u6a21\u578b")
+    db.add_equity(1, [point(s, i * (j + 1) + j / 8, i / 3 + j)
+                      for i in reversed(range(809)) for j, s in enumerate(seats)])
+    db.add_equity(2, [point("a", 0, 987)])
+    db.add_equity(1, [point("z", 808, -7), point("a", 1 / 8, 5)])
+    conn = db.conn()
+    conn.execute("PRAGMA reverse_unordered_selects=ON")
+    expected = reference(db, 1, 0, 17)
+    queries = []
+    conn.set_trace_callback(lambda sql: queries.append(sql[:140]))
+    try:
+        actual = db.equity_series(1, max_points=17)
+    finally:
+        conn.set_trace_callback(None)
+    assert list(actual.items()) == list(expected.items())
+    assert sum(s.startswith("SELECT p0.ts, p0.equity, p1.ts") for s in queries) == 18
+    for limit in (1, 3, 18, 71):
+        assert db.equity_series(1, max_points=limit) == reference(db, 1, 0, limit)
+    assert not conn.in_transaction
+
+
+def test_equal_times_empty_seats_and_uneven_full_windows(db, monkeypatch):
+    monkeypatch.setattr("arena.db._EQUITY_GROUP_LIMIT", 512)
+    for cid, sizes in enumerate(((0, 500, 500), (500, 0, 500), (774, 775, 774), (779, 779, 779)), 1):
+        # An archived seat may have no point at or after the requested time.
+        for seat, size in zip(("a", "b", "c"), sizes):
+            db.add_equity(cid, [point(seat, -1, 10)])
+            db.add_equity(cid, [point(seat, i, i + ord(seat)) for i in reversed(range(size))])
+        for limit in (1, 17, 99):
+            expected = reference(db, cid, 0, limit)
+            actual = db.equity_series(cid, max_points=limit)
+            assert list(actual.items()) == list(expected.items())
+            assert list(actual) == sorted(actual)
+        assert db.equity_series(cid, since=1000) == {}
+
+
 def test_shared_snapshot_keys_preserve_signed_integer_extremes_and_no_json_fallback(db):
     db.add_equity(1, [point(s, i, i * 2 + j)
                       for i in range(600) for j, s in enumerate(("z", "a", "b"))])

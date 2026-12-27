@@ -832,17 +832,37 @@ class Database:
                 latest = self.equity_latest_ts(comp_id)
                 if latest is not None:
                     since = max(since, latest - range_sec)
-            counts = conn.execute(
-                _EQUITY_SEATS +
+            # Count the first seat once. A single bounded index pass gives
+            # exact lengths for the others when all their final keys match.
+            first, count = conn.execute(
                 "SELECT id, (SELECT COUNT(*) FROM equity_snapshots "
-                "WHERE competition_id=?1 AND trader_id=seats.id AND ts>=?2) "
-                "FROM seats WHERE id IS NOT NULL", (comp_id, since),
-            )
-            # A snapshot normally contains one point per seat at the same
-            # timestamp. Verify the layout before sharing work between seats.
-            batch = counts.fetchmany(_EQUITY_BATCH + 1)
-            if 2 <= len(batch) <= _EQUITY_BATCH and max_points <= _EQUITY_KEY_LIMIT:
-                aligned = self._equity_aligned(conn, comp_id, since, batch, max_points)
+                "WHERE competition_id=?1 AND trader_id=anchor.id AND ts>=?2) "
+                "FROM (SELECT MIN(trader_id) AS id FROM equity_snapshots WHERE competition_id=?1) AS anchor",
+                (comp_id, since),
+            ).fetchone()
+            if first is None:
+                return {}
+            count_rest = (_EQUITY_SEATS +
+                          "SELECT id, (SELECT COUNT(*) FROM equity_snapshots "
+                          "WHERE competition_id=?1 AND trader_id=seats.id AND ts>=?2) "
+                          "FROM seats WHERE id>?3")
+            args = (comp_id, since, first)
+            single = 256 <= count <= _EQUITY_KEY_LIMIT and max_points < count <= 32 * max_points
+            if single:
+                seats = [first] + [s for (s,) in conn.execute(
+                    _EQUITY_SEATS + "SELECT id FROM seats WHERE id>?2 LIMIT ?3",
+                    (comp_id, first, _EQUITY_BATCH))]
+                if 2 <= len(seats) <= _EQUITY_BATCH:
+                    aligned = self._equity_aligned(conn, comp_id, since, seats, count, max_points)
+                    if aligned is not None:
+                        return dict(sorted(aligned.items(), key=lambda item: item[1][0][0]))
+
+            counts = conn.execute(count_rest, args)
+            batch = [(first, count), *counts.fetchmany(_EQUITY_BATCH)]
+            if (not single and 2 <= len(batch) <= _EQUITY_BATCH and max_points <= _EQUITY_KEY_LIMIT
+                    and all(n == count for _, n in batch)):
+                seats = [seat for seat, _ in batch]
+                aligned = self._equity_aligned(conn, comp_id, since, seats, count, max_points)
                 if aligned is not None:
                     return dict(sorted(aligned.items(), key=lambda item: item[1][0][0]))
             series = {}
@@ -873,6 +893,10 @@ class Database:
             for start in range(0, len(sparse), _EQUITY_BATCH):
                 batch = sparse[start:start + _EQUITY_BATCH]
                 outputs = [series[seat] for seat, _ in batch]
+                if (len(batch) > 1 and batch[0][1] > _EQUITY_GROUP_LIMIT
+                        and all(n == batch[0][1] for _, n in batch)):
+                    self._equity_sparse_batch(conn, comp_id, since, batch, max_points, outputs)
+                    continue
                 streams = [self._equity_samples(conn, comp_id, seat, since, count, max_points)
                            for seat, count in batch]
                 # Each sparse stream includes exactly one additional final point.
@@ -884,21 +908,48 @@ class Database:
         # Preserve the original order of first appearance across uneven histories.
         return dict(sorted(series.items(), key=lambda item: item[1][0][0]))
 
+    @staticmethod
+    def _equity_sparse_batch(conn: sqlite3.Connection, comp_id: int, since: float,
+                             batch: list, limit: int, outputs: list) -> None:
+        """Seek to the next ordinal independently, in one bounded query per position."""
+        cursor = _equity_cursor(conn)
+        width = len(batch)
+        params = [comp_id, 0, *(seat for seat, _ in batch), *([since] * width)]
+        fields, tables, predicates = [], [], []
+        for i in range(width):
+            fields.extend([f"p{i}.ts", f"p{i}.equity"])
+            tables.append(f"equity_snapshots AS p{i}")
+            predicates.append(f"p{i}.rowid=(SELECT rowid FROM equity_snapshots WHERE competition_id=?1 "
+                              f"AND trader_id=?{i+3} AND ts>=?{i+3+width} ORDER BY ts LIMIT 1 OFFSET ?2)")
+        query = f"SELECT {', '.join(fields)} FROM {' CROSS JOIN '.join(tables)} WHERE {' AND '.join(predicates)}"
+        previous = 0
+        count = batch[0][1]
+        step = count / limit
+        for position in range(limit + 1):
+            target = int(position * step) if position < limit else count - 1
+            params[1] = target - previous
+            row = cursor.execute(query, params).fetchone()
+            # The offset is shared, but each seat resumes at its own timestamp.
+            params[2 + width:] = row[::2]
+            for i, output in enumerate(outputs):
+                output.append([row[2 * i], row[2 * i + 1]])
+            previous = target
+
     def _equity_aligned(self, conn: sqlite3.Connection, comp_id: int, since: float,
-                        counts: list, limit: int) -> Optional[Dict[str, List[list]]]:
+                        seats: list, count: int, limit: int) -> Optional[Dict[str, List[list]]]:
         """Read matching snapshots together, with independent reads for outliers."""
-        count = counts[0][1]
-        if not (256 <= count <= _EQUITY_GROUP_LIMIT and all(n == count for _, n in counts)):
+        if not 256 <= count <= _EQUITY_GROUP_LIMIT:
             return None
         sampled = count > limit
         if sampled and (count > 32 * limit or limit > _EQUITY_KEY_LIMIT // 2):
             return None
         cursor = _equity_cursor(conn)
-        seats = [seat for seat, _ in counts]
         edge = ("SELECT rowid FROM equity_snapshots WHERE competition_id=?1 "
                 "AND trader_id=?2 AND ts>=?3 ORDER BY ts")
         bounds = f"SELECT ({edge} LIMIT 1), ({edge} DESC LIMIT 1)"
         ends = [cursor.execute(bounds, (comp_id, seat, since)).fetchone() for seat in seats]
+        if any(lo is None for lo, _ in ends):
+            return None
         first, last = ends[0]
         shifts = [lo - first for lo, _ in ends]
         if max(shifts) - min(shifts) >= len(seats) or any(
@@ -911,7 +962,7 @@ class Database:
         if sampled:
             if not any(row[0] == "json_each" for row in conn.execute("PRAGMA module_list")):
                 return None
-            keys = self._equity_group_keys(cursor, comp_id, since, joined, count, limit)
+            keys = self._equity_group_keys(cursor, comp_id, since, joined, count, limit, last)
             if keys is None:
                 return None
             selected = keys[seats[0]]
@@ -943,13 +994,14 @@ class Database:
 
     @staticmethod
     def _equity_group_keys(cursor: sqlite3.Cursor, comp_id: int, since: float, shifts: dict,
-                           count: int, limit: int) -> Optional[Dict[str, str]]:
+                           count: int, limit: int, last: int) -> Optional[Dict[str, str]]:
         """Compare exact sample ordinals, even after interior backfills."""
         targets = Database._equity_positions(count, limit)
         starts = dict.fromkeys(shifts, since)
         chosen = {seat: [] for seat in shifts}
         # Longer histories also retain the selected keys from earlier chunks.
-        capacity = _EQUITY_KEY_LIMIT if count <= _EQUITY_KEY_LIMIT else _EQUITY_KEY_LIMIT // 2
+        single = count <= _EQUITY_KEY_LIMIT
+        capacity = _EQUITY_KEY_LIMIT if single else _EQUITY_KEY_LIMIT // 2
         offset = index = 0
         while offset < count:
             # End each bounded index scan at a selected row. Resume strictly
@@ -962,8 +1014,9 @@ class Database:
             query = ("SELECT group_concat(rid) FROM (SELECT rowid - ? AS rid FROM equity_snapshots "
                      f"WHERE competition_id=? AND trader_id=? AND ts{op}? ORDER BY ts LIMIT ?)")
             reference = shared = None
+            size_bound = capacity if single else size
             for seat, shift in shifts.items():
-                ids = cursor.execute(query, (shift, comp_id, seat, starts[seat], size)).fetchone()[0]
+                ids = cursor.execute(query, (shift, comp_id, seat, starts[seat], size_bound)).fetchone()[0]
                 if ids is None:
                     return None
                 if ids == reference:
@@ -974,12 +1027,20 @@ class Database:
                     if "." in ids or "e" in ids or "E" in ids:
                         return None
                     values = ids.split(",")
-                    if len(values) != size:
+                    if len(values) == size:
+                        picks = [values[i - offset] for i in targets[index:end]]
+                    elif single:
+                        picks = values if len(values) <= limit else [
+                            values[i] for i in Database._equity_positions(len(values), limit)]
+                    else:
                         return None
-                    picks = [values[i - offset] for i in targets[index:end]]
                     del values
                     if reference is None:
                         reference, shared = ids, picks
+                # All endpoint shifts were checked against this normalized
+                # final rowid. A truncated range cannot satisfy this equality.
+                if single and int(picks[-1]) != last:
+                    return None
                 chosen[seat].extend(picks)
                 if offset + size < count:
                     starts[seat] = cursor.execute(
