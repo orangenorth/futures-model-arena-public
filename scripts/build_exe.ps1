@@ -51,7 +51,7 @@ Invoke-Step "Install dependencies" { & $Python @PythonPrefix -m pip install -r r
 Invoke-Step "Install openctp-ctp" { & $Python @PythonPrefix -m pip install "openctp-ctp>=6.7" }
 Invoke-Step "Validate the CTP SDK" { & $Python @PythonPrefix -c "from openctp_ctp import mdapi; print(mdapi.CThostFtdcMdApi.GetApiVersion())" }
 # A relative collection target avoids treating brackets in the absolute cwd as a node ID.
-Invoke-Step "Run tests" { & $Python @PythonPrefix -m pytest tests/ -q }
+Invoke-Step "Run tests" { & $Python @PythonPrefix -m scripts.run_offline_tests tests/ -q }
 
 Invoke-Step "PyInstaller build" { & $Python @PythonPrefix -m PyInstaller arena.spec --noconfirm --distpath $OutputRoot --workpath $WorkDir }
 if (-not (Test-Path -LiteralPath (Join-Path $PackageDir 'FuturesArena.exe'))) { throw 'PyInstaller did not produce FuturesArena.exe.' }

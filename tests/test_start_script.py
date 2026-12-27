@@ -29,6 +29,6 @@ def test_windows_build_script_checks_every_native_step():
     script = raw.decode("utf-8-sig")
     assert '.venv\\Scripts\\python.exe' in script
     assert "$LASTEXITCODE -ne 0" in script
-    for step in ("-m pip install", "-m pytest", "-m PyInstaller"):
+    for step in ("-m pip install", "-m scripts.run_offline_tests tests/ -q", "-m PyInstaller"):
         line = next(l for l in script.splitlines() if step in l)
         assert line.lstrip().startswith("Invoke-Step"), line

@@ -7,7 +7,7 @@ locally:
 ```sh
 python -m pip install ruff==0.14.5
 python -m ruff check .
-python -m pytest tests/ -q
+python -m scripts.run_offline_tests tests/ -q
 ```
 
 The initial rule set targets syntax errors, invalid comparisons and control flow,
@@ -23,9 +23,10 @@ contract naming and quote validation remain in `arena/market/ctp.py`, exercised 
 sites do not use the duplicates. Indicator and metric regressions remain in
 `tests/test_indicators_metrics.py`.
 
-The existing complete pytest suite stays in its own workflow. This new workflow
-does not edit the packaging and replay changes in the existing PR #1; both can be
-reviewed independently.
+The complete pytest suite runs on Linux and Windows. CI and the Windows build
+use the same entry point to restrict outbound Python sockets to loopback.
+Child processes and native SDKs still need offline substitutes. The Windows
+build tests use fake tools and isolated package trees.
 
 No real provider credentials, external market connection or live trade is needed
 for this check. Native Windows UI acceptance still requires Windows. Making a

@@ -209,16 +209,17 @@ python scripts/discover_contract_universe.py --out config/contracts_universe_cn.
 - 同一数据库只允许一个实例运行；重复启动时会直接打开已运行实例的看板地址。
 - 国内期货的法定节假日表在 `config/contracts_cn.json` 的 `holidays`（含 `calendar_valid_until` 有效期）。该表仅维护已核验的法定工作日休市日期，交易所临时休市和夜盘以交易所公告为准；每年放假安排公布后请补充下一年，日历过期后软件每天提醒一次。
 - 实时行情的新鲜度闸门只检查当前可交易的品种：启动决策前、提交模型前和执行模型动作前均会检查；任一报价缺失、无效、异常未来时间或超过 5 分钟未更新时不会执行模型动作，并保留零成交的拒绝审计记录。盯市的止损、止盈和强平也只使用当前开市、有限正价且未过期的实时报价；回放模式使用自身时间轴，不按墙钟判陈旧。
-- 离线导出阶段结果：`python scripts/export_results.py --db data/arena.db --out results`（`--competition ID` 可导出历史竞赛；时间按该竞赛创建时的时区）。
+- 离线导出阶段结果可运行 `python scripts/export_results.py --db data/arena.db --out results`。四份 CSV 共用一个只读数据库快照，时间按竞赛创建时的时区显示。可用 `--competition ID` 选择历史竞赛。数据库不存在或找不到该竞赛时，命令会报错退出。
 
 ## 开发
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q
+python -m scripts.run_offline_tests tests/ -q
 ```
 
-提交前的 Ruff 正确性检查见 [docs/quality-checks.md](docs/quality-checks.md)。
+开发测试、Windows 打包测试和 CI 使用同一入口。它会限制 Python 套接字向本机回环地址以外发起连接，允许本机看板测试。
+子进程和原生 SDK 仍须使用离线替身。提交前的 Ruff 正确性检查见 [docs/quality-checks.md](docs/quality-checks.md)。
 
 目录：`arena/`（config、db、market、exchange、engine、traders、server、desktop）、`web/`（看板）、`config/`、`tests/`、`docs/`、`scripts/`。
 

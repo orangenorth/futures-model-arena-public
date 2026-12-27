@@ -78,7 +78,7 @@ elif "-c" in args and "openctp_ctp" in args[-1]:
     stage = "ctp_check"
 elif args[:2] == ["-m", "pip"]:
     stage = "ctp_install" if any("openctp-ctp" in a for a in args) else "dependencies"
-elif args[:2] == ["-m", "pytest"]:
+elif args[:2] == ["-m", "scripts.run_offline_tests"]:
     stage = "tests"
 elif args[:2] == ["-m", "PyInstaller"]:
     stage = "packager"
@@ -262,7 +262,7 @@ def test_build_scopes_pytest_to_a_relative_tests_directory(build_fixture):
     assert result.returncode == 0, result.stdout + result.stderr
     tests = [call["args"] for call in fixture.calls() if call["stage"] == "tests"]
     # An implicit absolute cwd containing brackets is parsed as a pytest node ID.
-    assert tests == [["-m", "pytest", "tests/", "-q"]]
+    assert tests == [["-m", "scripts.run_offline_tests", "tests/", "-q"]]
 
 
 @pytest.mark.parametrize("layout", ("internal", "flat"))
