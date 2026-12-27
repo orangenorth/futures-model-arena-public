@@ -176,14 +176,16 @@ def create_app(engine: Engine, web_dir: Path, control_token: Optional[str] = Non
         return engine.state()
 
     @app.get("/api/equity")
-    def equity(since: float = 0, max_points: int = 1500, range_sec: float = 0):
+    def equity(since: float = 0, max_points: int = Query(1500, ge=1), range_sec: float = 0):
         # range_sec 相对最新快照而不是浏览器时间：回放竞赛的时间轴与墙钟无关
         if range_sec > 0:
             latest = db.equity_latest_ts(engine.comp_id)
             if latest is not None:
                 since = max(since, latest - range_sec)
-        return {"series": db.equity_series(engine.comp_id, since=since, max_points=max_points),
-                "initial_cash": engine.initial_cash}
+        # Both fields are already JSON primitives. Avoid a second recursive
+        # traversal of thousands of point pairs on every dashboard refresh.
+        return JSONResponse({"series": db.equity_series(engine.comp_id, since=since, max_points=max_points),
+                             "initial_cash": engine.initial_cash})
 
     @app.get("/api/trades")
     def trades(trader: Optional[str] = None, limit: int = Query(100, le=1000), offset: int = 0):

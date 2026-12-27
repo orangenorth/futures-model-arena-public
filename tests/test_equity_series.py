@@ -1,0 +1,186 @@
+"""Offline regression and scaling checks for the dashboard's equity history."""
+import csv
+from datetime import timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+import pytest
+
+from arena.config import AppConfig, load_config
+from arena.db import Database
+from arena.engine.loop import Engine
+from arena.models import EquityPoint
+from arena.server.api import create_app
+
+
+@pytest.fixture
+def db(tmp_path):
+    database = Database(tmp_path / "curves.db")
+    try:
+        yield database
+    finally:
+        database.close()
+
+
+def point(seat, ts, value):
+    return EquityPoint(seat, ts, value, 1000, 0, 0)
+
+
+def reference(db, cid, since, limit):
+    """Original full-materialization algorithm as a small-data oracle."""
+    result = {}
+    for seat, ts, value in db.conn().execute(
+        "SELECT trader_id, ts, equity FROM equity_snapshots "
+        "WHERE competition_id=? AND ts>=? ORDER BY ts", (cid, since),
+    ):
+        result.setdefault(seat, []).append([ts, value])
+    for seat, points in result.items():
+        if len(points) > limit:
+            step = len(points) / limit
+            selected = [points[int(i * step)] for i in range(limit)]
+            if selected[-1] is not points[-1]:
+                selected.append(points[-1])
+            result[seat] = selected
+    return result
+
+
+def test_sampling_matches_history_including_replacements_and_unregistered_seats(db):
+    assert db.equity_latest_ts(1) is None
+    assert db.equity_series(1) == {}
+    # Uneven timestamps, backfills, identical timestamps across seats, and a
+    # non-integer stride where int(i * step) can differ from i * n // limit.
+    db.add_equity(1, [point("late", 800.5, 0), point("early", -1, -4)])
+    db.add_equity(1, [point(seat, i / 8 + (i // 9) * 8, i / 3)
+                      for seat, count in (("z", 116), ("a", 497), ("late", 19))
+                      for i in reversed(range(count))])
+    db.add_equity(1, [point("a", 0, 3.14), point("a", 0, 9.1)])
+    db.add_equity(2, [point("z", 12345.5, -1)])
+    assert db.equity_latest_ts(1) == 800.5
+    assert db.equity_latest_ts(2) == 12345.5
+    assert db.equity_latest_ts(3) is None
+    for since in (-1, 0, 0.125, 8, 8.001, 75, 800.5, 801):
+        for limit in (1, 2, 3, 7, 29, 30, 100, 115, 116, 117, 125, 2000):
+            expected = reference(db, 1, since, limit)
+            actual = db.equity_series(1, since, limit)
+            assert list(actual.items()) == list(expected.items()), (since, limit)
+
+
+def test_read_stays_in_one_snapshot_when_another_connection_writes(db):
+    db.add_equity(1, [point("a", i, i) for i in range(100)])
+    expected = reference(db, 1, 0, 5)
+    writer = Database(db.path)
+    commits = []
+
+    def interleave(sql):
+        if not commits and sql.startswith("SELECT ts, equity"):
+            writer.add_equity(1, [point("a", 10.5, -1), point("a", 99, -2), point("a", 100, -3)])
+            commits.append(True)
+
+    try:
+        db.conn().set_trace_callback(interleave)
+        assert db.equity_series(1, max_points=5) == expected
+        assert commits == [True]
+    finally:
+        db.conn().set_trace_callback(None)
+        writer.close()
+    assert not db.conn().in_transaction
+    assert db.equity_series(1, max_points=5) == reference(db, 1, 0, 5)
+
+
+def test_read_preserves_callers_transaction_and_recovers_on_error(db, monkeypatch):
+    db.conn().execute("BEGIN")
+    try:
+        db.conn().execute("INSERT INTO equity_snapshots VALUES (1,'a',1,3,1,0,0)")
+        assert db.equity_series(1) == {"a": [[1, 3]]}
+        assert db.conn().in_transaction
+    finally:
+        db.conn().rollback()
+    assert db.equity_series(1) == {}
+
+    db.add_equity(1, [point("a", 0, 3)])
+
+    def fail(*args):
+        raise RuntimeError("read failed")
+
+    monkeypatch.setattr(db, "_equity_points", fail)
+    with pytest.raises(RuntimeError, match="read failed"):
+        db.equity_series(1)
+    assert not db.conn().in_transaction
+
+
+def test_sparse_charts_return_bounded_rows_and_recent_queries_skip_old_history(db):
+    db.add_equity(1, [point(seat, ts, ts + 1) for ts in range(5000) for seat in ("a", "b")])
+    conn = db.conn()
+    original = conn.row_factory
+    rows = 0
+    steps = 0
+
+    def count_row(cursor, row):
+        nonlocal rows
+        rows += 1
+        return original(cursor, row)
+
+    def progress():
+        nonlocal steps
+        steps += 100
+        return 0
+
+    conn.row_factory = count_row
+    try:
+        chart = db.equity_series(1, max_points=10)
+        assert len(chart["a"]) == len(chart["b"]) == 11
+        assert rows < 40  # Includes the metadata for both seats.
+        conn.set_progress_handler(progress, 100)
+        latest = db.equity_latest_ts(1)
+        recent = db.equity_series(1, since=latest - 1)
+        assert recent["a"] == recent["b"] == [[4998, 4999], [4999, 5000]]
+        assert steps < 5000  # Generous headroom, still below one full history scan.
+    finally:
+        conn.row_factory = original
+        conn.set_progress_handler(None, 0)
+
+
+def test_dashboard_range_and_export_are_independent(db):
+    db.add_equity(1, [point("a", i * 60, i + 0.5) for i in range(60)])
+    db.add_equity(2, [point("other", 99999, 2)])
+    root = Path(__file__).resolve().parents[1]
+    engine = SimpleNamespace(db=db, cfg=AppConfig(base_dir=root), comp_id=1,
+                             initial_cash=1000, product_research=None, tz=timezone.utc)
+    with TestClient(create_app(engine, root / "web", control_token="")) as client:
+        for limit in (0, -1):
+            with pytest.raises(ValueError, match="max_points"):
+                db.equity_series(1, max_points=limit)
+            assert client.get(f"/api/equity?max_points={limit}").status_code == 422
+        for since in (0, 3480, 3600):
+            res = client.get(f"/api/equity?range_sec=240&since={since}&max_points=1")
+            assert res.status_code == 200
+            assert res.json() == {"series": reference(db, 1, max(3300, since), 1), "initial_cash": 1000}
+        res = client.get("/api/export/equity.csv")
+        assert res.status_code == 200
+        rows = list(csv.reader(res.content.decode("utf-8-sig").splitlines()))
+        assert rows[0] == ["trader", "time", "equity"]
+        assert [float(row[2]) for row in rows[1:]] == [i + 0.5 for i in range(60)]
+
+
+def test_offline_demo_returns_the_documented_chart(db):
+    root = Path(__file__).resolve().parents[1]
+    cfg = load_config(root / "config" / "demo.yaml", base_dir=root)
+    assert cfg.competition.market == "replay" and all(t.provider == "rule" for t in cfg.traders)
+    cfg.storage.db_path = str(db.path)
+    cfg.storage.log_dir = str(db.path.parent / "logs")
+    engine = Engine(cfg, db, accelerate=True)
+    try:
+        for _ in range(13):
+            engine._tick()
+            engine._snapshot()
+        with TestClient(create_app(engine, root / "web", control_token="")) as client:
+            res = client.get("/api/equity?range_sec=86400&max_points=3")
+            assert res.status_code == 200
+            series = res.json()["series"]
+            assert set(series) == {t.id for t in cfg.traders}
+            assert all(len(points) == 4 for points in series.values())
+            latest = db.equity_latest_ts(engine.comp_id)
+            assert series == reference(db, engine.comp_id, latest - 86400, 3)
+    finally:
+        engine.stop()

@@ -114,10 +114,35 @@ python scripts\check_llm.py deepseek        # 换成 qwen / kimi / glm，或不�
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build_exe.ps1
-# 产出 dist\FuturesArena\FuturesArena.exe，配置在 dist\FuturesArena\config\
+# 产出 dist\<本次构建编号>\FuturesArena\FuturesArena.exe，配置在同级 config\
 ```
 
 依赖 Windows 10/11 自带的 WebView2 运行时；窗口启动失败时自动改用系统浏览器打开看板。
+
+每次构建写入全新目录；也可用 `-OutputRoot <全新目录>` 指定输出位置。已有目录会被拒绝，旧安装的配置、数据库和日志不会被删除。包中包含六份公共配置资源，不包含真实 `config/config.yaml`。
+
+Source paths are treated literally, including spaces, Chinese characters, and square brackets.
+Keep the Python/PyInstaller environment itself in a path without square brackets: current
+PyInstaller hook discovery treats its installation path as a glob pattern and can silently
+miss hooks there. For a bracketed source path, use an external environment on `PATH` and do
+not place a project-local `.venv` under that path; the build prefers a local `.venv` when present.
+The source/output path fixes do not patch this upstream packager limitation.
+The build accepts a public `config` directory already created inside its fresh package by a
+flat-layout packager; it still rejects every existing `OutputRoot`, including empty directories.
+A failed or interrupted build keeps its partial output. Retry with a new output directory.
+Relative `OutputRoot` arguments are resolved against the launching process directory; use an
+absolute path when invoking the script from another directory. A new package does not migrate
+or automatically resume a database from an older installation.
+
+For an offline Windows package check, run `scripts/verify_windows_package.py` with
+`--package` (the built onedir folder), `--acceptance-root` (a new, nonexistent folder), and
+`--reference-config` (this checkout's public `config` folder). All three paths must be absolute
+and non-overlapping; the acceptance folder's parent must already exist. Use the build's Python
+environment. The verifier hashes all six external/bundled resources, scans for runtime/private
+payloads, and runs only copies with generated replay data and rule-based traders. It checks
+configuration selection, headless startup/shutdown, and bounded synthetic SQLite persistence.
+It does not test real accounts, a real installation upgrade, CTP connectivity, or the GUI.
+It never publishes a package. Keep its generated report and test copies outside the repository.
 
 ## 竞赛规则（可在 config 中调整）
 
@@ -143,6 +168,17 @@ powershell -ExecutionPolicy Bypass -File scripts\build_exe.ps1
 - 赛前多空决策室：执行池快照、全量候选 5m 技术宽度、四份开场观点、四份反证、会话状态与历史记录；完整逐合约状态可回放，模型只取得有界汇总。若全量覆盖未完成会清楚标为“未调用模型、不形成全量结论”；仲裁包只供手动复制给 Codex 审阅，不会触发交易。
 - 品种宇宙（候选目录，只读）：代码、中文名、交易所、报价与 5m/15m/1h 历史可用性、是否已有本地规格、是否本期启用；带筛选框与独立滚动容器。
 - 系统事件：成交、熔断、异常等。
+
+### 离线核对权益曲线
+
+运行 `python run.py --config config/demo.yaml --accelerate --headless --port 8765`，
+打开[本地看板](http://127.0.0.1:8765/)，在「全部」和「1天」之间切换。
+时间窗口以当前竞赛的最新快照为终点。长历史会按席位读取抽样点，无需修改已有数据库。
+
+累积几轮快照后，可查看[最近一天的抽样结果](http://127.0.0.1:8765/api/equity?range_sec=86400&max_points=3)。
+`max_points` 是每个席位的抽样点数，默认 1500，最小为 1。若末点未被抽中会额外补上，
+因此示例中每个席位最多返回 4 个点。抽样按快照序号等距选取，可能略过中间的峰谷。
+要核对明细可[导出权益 CSV](http://127.0.0.1:8765/api/export/equity.csv)，其独立抽样上限为每席 100 万点，另保留末点。
 
 ## 品种候选目录（只读，不是交易池）
 
@@ -173,16 +209,17 @@ python scripts/discover_contract_universe.py --out config/contracts_universe_cn.
 - 同一数据库只允许一个实例运行；重复启动时会直接打开已运行实例的看板地址。
 - 国内期货的法定节假日表在 `config/contracts_cn.json` 的 `holidays`（含 `calendar_valid_until` 有效期）。该表仅维护已核验的法定工作日休市日期，交易所临时休市和夜盘以交易所公告为准；每年放假安排公布后请补充下一年，日历过期后软件每天提醒一次。
 - 实时行情的新鲜度闸门只检查当前可交易的品种：启动决策前、提交模型前和执行模型动作前均会检查；任一报价缺失、无效、异常未来时间或超过 5 分钟未更新时不会执行模型动作，并保留零成交的拒绝审计记录。盯市的止损、止盈和强平也只使用当前开市、有限正价且未过期的实时报价；回放模式使用自身时间轴，不按墙钟判陈旧。
-- 离线导出阶段结果：`python scripts/export_results.py --db data/arena.db --out results`（`--competition ID` 可导出历史竞赛；时间按该竞赛创建时的时区）。
+- 离线导出阶段结果可运行 `python scripts/export_results.py --db data/arena.db --out results`。四份 CSV 共用一个只读数据库快照，时间按竞赛创建时的时区显示。可用 `--competition ID` 选择历史竞赛。数据库不存在或找不到该竞赛时，命令会报错退出。
 
 ## 开发
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q
+python -m scripts.run_offline_tests tests/ -q
 ```
 
-提交前的 Ruff 正确性检查见 [docs/quality-checks.md](docs/quality-checks.md)。
+开发测试、Windows 打包测试和 CI 使用同一入口。它会限制 Python 套接字向本机回环地址以外发起连接，允许本机看板测试。
+子进程和原生 SDK 仍须使用离线替身。提交前的 Ruff 正确性检查见 [docs/quality-checks.md](docs/quality-checks.md)。
 
 目录：`arena/`（config、db、market、exchange、engine、traders、server、desktop）、`web/`（看板）、`config/`、`tests/`、`docs/`、`scripts/`。
 

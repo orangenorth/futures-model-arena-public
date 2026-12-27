@@ -31,6 +31,19 @@ log = logging.getLogger("arena.db")
 
 LEGACY_COMPETITION_TIMEZONE = "Asia/Shanghai"
 
+# Walk distinct seat keys using the existing (competition_id, trader_id, ts)
+# index. A DISTINCT scan would visit the entire history even for a one-day view.
+# Use the snapshot keys directly so archived/unregistered seats are included.
+_EQUITY_SEATS = """
+WITH RECURSIVE seats(id) AS (
+    SELECT MIN(trader_id) FROM equity_snapshots WHERE competition_id=?1
+    UNION ALL
+    SELECT (SELECT MIN(trader_id) FROM equity_snapshots
+            WHERE competition_id=?1 AND trader_id>seats.id)
+    FROM seats WHERE id IS NOT NULL
+)
+"""
+
 # The database retains the internal error code for local diagnostics, but the
 # browser may only receive one of these fixed, non-sensitive categories.
 PUBLIC_DEBATE_FAILURE_CATEGORY_BY_ERROR = {
@@ -418,11 +431,15 @@ def competition_timezone(comp: Optional[dict]) -> Optional[str]:
 
 
 class Database:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, read_only: bool = False):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._read_only = read_only
         self._local = threading.local()
         self._write_lock = threading.RLock()
+        if read_only:
+            # An export must not create a database or migrate its schema.
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.conn() as c:
             c.executescript(SCHEMA)
             self._migrate_md_bars(c)
@@ -534,10 +551,12 @@ class Database:
     def conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "conn", None)
         if c is None:
-            c = sqlite3.connect(str(self.path), timeout=30, check_same_thread=False, isolation_level=None)
+            target = self.path.resolve().as_uri() + "?mode=ro" if self._read_only else str(self.path)
+            c = sqlite3.connect(target, uri=self._read_only, timeout=30, check_same_thread=False, isolation_level=None)
             c.row_factory = sqlite3.Row
-            c.execute("PRAGMA journal_mode=WAL")
-            c.execute("PRAGMA synchronous=NORMAL")
+            if not self._read_only:
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("PRAGMA synchronous=NORMAL")
             c.execute("PRAGMA busy_timeout=30000")
             c.execute("PRAGMA foreign_keys=ON")
             self._local.conn = c
@@ -547,13 +566,16 @@ class Database:
         c = getattr(self._local, "conn", None)
         if c is not None:
             try:
-                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                if not self._read_only:
+                    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error:
                 pass
             c.close()
             self._local.conn = None
 
     def checkpoint(self):
+        if self._read_only:
+            return
         with self._write_lock:
             try:
                 self.conn().execute("PRAGMA wal_checkpoint(PASSIVE)")
@@ -778,27 +800,70 @@ class Database:
             )
 
     def equity_series(self, comp_id: int, since: float = 0, max_points: int = 2000) -> Dict[str, List[list]]:
-        rows = self._q(
-            "SELECT trader_id, ts, equity FROM equity_snapshots WHERE competition_id=? AND ts>=? ORDER BY ts",
-            (comp_id, since),
-        )
-        out: Dict[str, List[list]] = {}
-        for r in rows:
-            out.setdefault(r["trader_id"], []).append([r["ts"], r["equity"]])
-        # 降采样，保证前端点数可控
-        for k, series in out.items():
-            if len(series) > max_points:
-                step = len(series) / max_points
-                sampled = [series[int(i * step)] for i in range(max_points)]
-                if sampled[-1] is not series[-1]:
-                    sampled.append(series[-1])
-                out[k] = sampled
-        return out
+        """Sample each seat by row position and always preserve its last point."""
+        if max_points < 1:
+            raise ValueError("max_points must be positive")
+        conn = self.conn()
+        # The counts and subsequent seeks must see the same WAL snapshot, even
+        # during an engine write. A savepoint also works inside a caller's transaction.
+        conn.execute("SAVEPOINT chart_read")
+        try:
+            counts = conn.execute(
+                _EQUITY_SEATS +
+                "SELECT id, (SELECT COUNT(*) FROM equity_snapshots "
+                "WHERE competition_id=?1 AND trader_id=seats.id AND ts>=?2) "
+                "FROM seats WHERE id IS NOT NULL", (comp_id, since),
+            )
+            series = {
+                seat: self._equity_points(conn, comp_id, seat, since, count, max_points)
+                for seat, count in counts if count
+            }
+        finally:
+            conn.execute("RELEASE chart_read")
+        # Preserve the original order of first appearance across uneven histories.
+        return dict(sorted(series.items(), key=lambda item: item[1][0][0]))
+
+    @staticmethod
+    def _equity_points(conn: sqlite3.Connection, comp_id: int, seat: str,
+                       since: float, count: int, limit: int) -> List[list]:
+        sql = ("SELECT ts, equity FROM equity_snapshots "
+               "WHERE competition_id=? AND trader_id=? AND ts>=? ORDER BY ts")
+        if count <= limit:
+            return [[ts, eq] for ts, eq in conn.execute(sql, (comp_id, seat, since))]
+
+        # Preserve int(i * step) exactly, including floating-point rounding.
+        # Stream short gaps: one SQL seek per point costs more than reading
+        # the few intervening rows when a view barely exceeds its budget.
+        step = count / limit
+        points = []
+        if step < 4:
+            target = 0
+            for i, (ts, equity) in enumerate(conn.execute(sql, (comp_id, seat, since))):
+                if i == target or i == count - 1:
+                    points.append([ts, equity])
+                    target = int(len(points) * step)
+            return points
+
+        # Offset from the last selected timestamp, never from the start of
+        # history. SQLite skips intervening index entries without returning them.
+        previous = 0
+        sql += " LIMIT 1 OFFSET ?"
+        for i in range(limit + 1):
+            target = int(i * step) if i < limit else count - 1
+            since, equity = conn.execute(sql, (comp_id, seat, since, target - previous)).fetchone()
+            points.append([since, equity])
+            previous = target
+        return points
 
     def equity_latest_ts(self, comp_id: int) -> Optional[float]:
         """最新权益快照的时间戳（回放竞赛的时间轴与墙钟无关，看板的时间范围以此为基准）。"""
-        rows = self._q("SELECT MAX(ts) AS mts FROM equity_snapshots WHERE competition_id=?", (comp_id,))
-        return float(rows[0]["mts"]) if rows and rows[0]["mts"] is not None else None
+        row = self.conn().execute(
+            _EQUITY_SEATS +
+            "SELECT MAX((SELECT MAX(ts) FROM equity_snapshots "
+            "WHERE competition_id=?1 AND trader_id=seats.id)) FROM seats WHERE id IS NOT NULL",
+            (comp_id,),
+        ).fetchone()
+        return float(row[0]) if row[0] is not None else None
 
     def equity_buckets(self, comp_id: int, trader_id: str, bucket_sec: int) -> List[list]:
         """按时间桶取每桶最后一个权益点：[[bucket_index, equity], ...]（用于 Sharpe 等低频指标）。"""
