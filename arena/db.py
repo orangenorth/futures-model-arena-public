@@ -48,6 +48,15 @@ WITH RECURSIVE seats(id) AS (
 )
 """
 
+
+def _equity_cursor(conn: sqlite3.Connection) -> sqlite3.Cursor:
+    """Point queries only unpack tuples. Keep any caller-supplied row factory."""
+    cursor = conn.cursor()
+    if cursor.row_factory is sqlite3.Row:
+        cursor.row_factory = None
+    return cursor
+
+
 # The database retains the internal error code for local diagnostics, but the
 # browser may only receive one of these fixed, non-sensitive categories.
 PUBLIC_DEBATE_FAILURE_CATEGORY_BY_ERROR = {
@@ -850,7 +859,7 @@ class Database:
     @staticmethod
     def _equity_points(conn: sqlite3.Connection, comp_id: int, seat: str,
                        since: float, count: int, limit: int) -> List[list]:
-        rows = conn.execute(_EQUITY_RANGE, (comp_id, seat, since))
+        rows = _equity_cursor(conn).execute(_EQUITY_RANGE, (comp_id, seat, since))
         if count <= limit:
             return [[ts, eq] for ts, eq in rows]
 
@@ -872,7 +881,7 @@ class Database:
         step = count / limit
         previous = 0
         sql = _EQUITY_RANGE + " LIMIT 1 OFFSET ?"
-        cursor = conn.cursor()
+        cursor = _equity_cursor(conn)
         for i in range(limit + 1):
             target = int(i * step) if i < limit else count - 1
             since, equity = cursor.execute(sql, (comp_id, seat, since, target - previous)).fetchone()

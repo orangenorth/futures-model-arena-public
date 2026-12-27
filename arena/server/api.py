@@ -5,6 +5,7 @@ import csv
 import io
 import os
 import secrets
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -13,9 +14,10 @@ from typing import Optional, Sequence
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from pydantic_core import to_json
 
 from ..admission import DEFAULT_LEDGER_FILE, load_ledger_projection
 from ..admission_source_policy import DEFAULT_SOURCE_POLICY_FILE, load_policy_or_none
@@ -27,6 +29,48 @@ from ..universe import (DEFAULT_UNIVERSE_FILE, DISCLAIMER, CatalogueCache, load_
 
 class ControlReq(BaseModel):
     action: str  # pause | resume | reset | force_round
+
+
+class _EquityCache(threading.local):
+    """One bounded set of dashboard responses per SQLite reader thread."""
+
+    def __init__(self):
+        self.version = None
+        self.bodies = {}
+
+    def current(self, conn):
+        # A caller's transaction may see uncommitted changes, or an older WAL
+        # snapshot. Never look up or publish responses in that case.
+        if conn.in_transaction:
+            return None
+        # data_version only compares reads on the *same* connection and only
+        # signals other writers. total_changes covers writes by this connection.
+        version = (conn, conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0])
+        if version != self.version:
+            self.version = version
+            self.bodies.clear()
+        return self
+
+    def put(self, key, body: bytes):
+        # Enough for the four default views. Never retain large custom queries.
+        if len(body) > 256 * 1024:
+            return
+        if len(self.bodies) >= 4:
+            self.bodies.pop(next(iter(self.bodies)))
+        self.bodies[key] = body
+
+
+def _equity_body(series: dict, initial_cash: float) -> bytes:
+    payload = {"series": series, "initial_cash": initial_cash}
+    # The two encoders can spell exponents differently. Use the fast path
+    # only in Python's fixed-point range, preserving the original handling
+    # of signed zero, very small or large numbers, and non-finite values.
+    if 1e-4 <= abs(initial_cash) < 1e16 and all(
+        1e-4 <= abs(ts) < 1e16 and 1e-4 <= abs(eq) < 1e16
+        for points in series.values() for ts, eq in points
+    ):
+        return to_json(payload)
+    return JSONResponse(payload).body
 
 
 CROSS_SITE_REFUSED = "跨站请求被拒绝：请在本机看板页面上操作"
@@ -126,6 +170,7 @@ def create_app(engine: Engine, web_dir: Path, control_token: Optional[str] = Non
         control_token = os.environ.get("ARENA_CONTROL_TOKEN")
     app = FastAPI(title="四模型期货竞赛", docs_url=None, redoc_url=None)
     db = engine.db
+    equity_cache = _EquityCache()
     universe_cache = CatalogueCache()
     research_scan = ResearchScanService(
         db,
@@ -177,15 +222,22 @@ def create_app(engine: Engine, web_dir: Path, control_token: Optional[str] = Non
 
     @app.get("/api/equity")
     def equity(since: float = 0, max_points: int = Query(1500, ge=1), range_sec: float = 0):
+        comp_id, initial_cash = engine.comp_id, engine.initial_cash
+        key = (comp_id, repr(initial_cash), since, max_points, range_sec)
+        cache = equity_cache.current(db.conn())
+        if cache is not None and key in cache.bodies:
+            # Only bytes are shared. Headers and response state belong to this request.
+            return Response(cache.bodies[key], media_type="application/json")
         # range_sec 相对最新快照而不是浏览器时间：回放竞赛的时间轴与墙钟无关
         if range_sec > 0:
-            latest = db.equity_latest_ts(engine.comp_id)
+            latest = db.equity_latest_ts(comp_id)
             if latest is not None:
                 since = max(since, latest - range_sec)
-        # Both fields are already JSON primitives. Avoid a second recursive
-        # traversal of thousands of point pairs on every dashboard refresh.
-        return JSONResponse({"series": db.equity_series(engine.comp_id, since=since, max_points=max_points),
-                             "initial_cash": engine.initial_cash})
+        series = db.equity_series(comp_id, since=since, max_points=max_points)
+        body = _equity_body(series, initial_cash)
+        if cache is not None:
+            cache.put(key, body)
+        return Response(body, media_type="application/json")
 
     @app.get("/api/trades")
     def trades(trader: Optional[str] = None, limit: int = Query(100, le=1000), offset: int = 0):
