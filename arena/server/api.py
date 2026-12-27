@@ -45,7 +45,10 @@ class _EquityCache(threading.local):
             return None
         # data_version only compares reads on the *same* connection and only
         # signals other writers. total_changes covers writes by this connection.
-        version = (conn, conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0])
+        data_version = conn.execute("PRAGMA data_version").fetchone()
+        if data_version is None:
+            return None
+        version = (conn, conn.total_changes, data_version[0])
         if version != self.version:
             self.version = version
             self.bodies.clear()
@@ -62,12 +65,15 @@ class _EquityCache(threading.local):
 
 def _equity_body(series: dict, initial_cash: float) -> bytes:
     payload = {"series": series, "initial_cash": initial_cash}
-    # The two encoders can spell exponents differently. Use the fast path
-    # only in Python's fixed-point range, preserving the original handling
-    # of signed zero, very small or large numbers, and non-finite values.
-    if 1e-4 <= abs(initial_cash) < 1e16 and all(
-        1e-4 <= abs(ts) < 1e16 and 1e-4 <= abs(eq) < 1e16
-        for points in series.values() for ts, eq in points
+    # Restrict the fast encoder to plain SQLite REAL pairs in Python's
+    # fixed-point range. Keep the original encoding and error behavior for
+    # unusual keys, legacy NULL/text cells, exponents and non-finite numbers.
+    if type(initial_cash) in (int, float) and 1e-4 <= abs(initial_cash) < 1e16 and all(
+        type(seat) is str and seat.isascii() and all(
+            type(ts) is float and type(eq) is float
+            and 1e-4 <= abs(ts) < 1e16 and 1e-4 <= abs(eq) < 1e16
+            for ts, eq in points
+        ) for seat, points in series.items()
     ):
         return to_json(payload)
     return JSONResponse(payload).body
@@ -228,12 +234,7 @@ def create_app(engine: Engine, web_dir: Path, control_token: Optional[str] = Non
         if cache is not None and key in cache.bodies:
             # Only bytes are shared. Headers and response state belong to this request.
             return Response(cache.bodies[key], media_type="application/json")
-        # range_sec 相对最新快照而不是浏览器时间：回放竞赛的时间轴与墙钟无关
-        if range_sec > 0:
-            latest = db.equity_latest_ts(comp_id)
-            if latest is not None:
-                since = max(since, latest - range_sec)
-        series = db.equity_series(comp_id, since=since, max_points=max_points)
+        series = db.equity_series(comp_id, since=since, max_points=max_points, range_sec=range_sec)
         body = _equity_body(series, initial_cash)
         if cache is not None:
             cache.put(key, body)

@@ -1,5 +1,6 @@
 """Dashboard responses follow the database snapshot, not a timer."""
 from contextlib import closing
+from decimal import Decimal
 import math
 from pathlib import Path
 import random
@@ -136,11 +137,16 @@ def test_equity_cursor_does_not_mutate_the_connection_factory(dashboard):
     assert conn.execute("SELECT 7 AS n").fetchone()["n"] == 7
 
 
-def test_encoding_matches_the_previous_response_at_float_boundaries():
+@pytest.mark.parametrize("seat", ["model", "seat-\u4e2d\u6587\n\t\""])
+def test_encoding_matches_the_previous_response_at_float_boundaries(seat):
     rng = random.Random(123)
     values = [1e-4, -1e-4, math.nextafter(1e16, 0), 123456789.125]
     values.extend((-1) ** i * 10.0 ** rng.uniform(-4, 16) for i in range(5000))
-    seat = "seat-\u4e2d\u6587\n\t\""
+    for power in (-4, -3, 0, 9, 15):
+        edge = 10.0 ** power
+        values.extend([edge, math.nextafter(edge, math.inf)])
+        if power > -4:
+            values.append(math.nextafter(edge, 0))
     for extra in ([], [1e-5], [1e-7], [5e-324], [1e16], [1e200], [0.0, -0.0]):
         series = {seat: [[1_700_000_000.0 + i / 8, value] for i, value in enumerate(values + extra)]}
         expected = JSONResponse({"series": series, "initial_cash": 1_000.0}).body
@@ -148,3 +154,76 @@ def test_encoding_matches_the_previous_response_at_float_boundaries():
     for invalid in (math.nan, math.inf, -math.inf):
         with pytest.raises(ValueError):
             _equity_body({"seat": [[1.0, invalid]]}, 1_000.0)
+
+
+def test_legacy_cells_and_keys_retain_the_original_json_behavior(dashboard):
+    engine, _, chart, _ = dashboard
+    for seat in ("model", "\u6a21\u578b\U0001f680", "\ud800", None, b"opaque"):
+        for ts, value in ((1.0, None), (None, 2.0), (1.0, "missing"), (1.0, Decimal("1.1")),
+                          (1.0, 1.0), (1.0, b"blob"), (1.0, 1e16)):
+            series = {seat: [[ts, value]]}
+            try:
+                expected = JSONResponse({"series": series, "initial_cash": 1000.0}).body
+            except (TypeError, UnicodeError) as error:
+                with pytest.raises(type(error)):
+                    _equity_body(series, 1000.0)
+            else:
+                assert _equity_body(series, 1000.0) == expected
+    # REAL affinity can retain text in a non-STRICT SQLite database.
+    engine.db.conn().execute("UPDATE equity_snapshots SET equity='missing' WHERE competition_id=1 AND ts=3540")
+    assert b'"missing"' in chart().body
+    assert b'"missing"' in chart().body
+
+
+def test_older_wal_snapshot_cannot_poison_new_dashboard_reads(dashboard):
+    engine, _, chart, _ = dashboard
+    conn = engine.db.conn()
+    previous = chart().body
+    with closing(Database(engine.db.path)) as writer:
+        conn.execute("BEGIN")
+        try:
+            assert chart().body == previous
+            writer.add_equity(1, [point(3540, -711.5)])
+            assert chart().body == previous
+            assert conn.in_transaction
+        finally:
+            conn.rollback()
+        assert b"-711.5" in chart().body
+        assert writer.conn().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+
+
+def test_window_endpoint_and_points_share_a_snapshot(dashboard, monkeypatch):
+    engine, _, chart, _ = dashboard
+    old_latest = engine.db.equity_latest_ts
+    commits = []
+    with closing(Database(engine.db.path)) as writer:
+        def concurrent_append(comp_id):
+            latest = old_latest(comp_id)
+            if not commits:
+                writer.add_equity(1, [point(7200, 100.25)])
+                commits.append(True)
+            return latest
+
+        monkeypatch.setattr(engine.db, "equity_latest_ts", concurrent_append)
+        old = chart(window=60).body
+        assert b"3480.0" in old and b"7200.0" not in old
+        new = chart(window=60).body
+        assert b"3480.0" not in new and b"7200.0" in new
+        assert new == chart(window=60).body
+
+
+def test_unavailable_data_version_disables_reuse(dashboard):
+    engine, _, chart, reads = dashboard
+    conn = engine.db.conn()
+
+    def no_version(action, name, *args):
+        if action == sqlite3.SQLITE_PRAGMA and name == "data_version":
+            return sqlite3.SQLITE_IGNORE
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(no_version)
+    try:
+        assert chart().body == chart().body
+        assert len(reads) == 2
+    finally:
+        conn.set_authorizer(None)

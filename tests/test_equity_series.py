@@ -2,6 +2,7 @@
 import csv
 from datetime import timezone
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -142,6 +143,69 @@ def test_multi_seat_reads_share_snapshot_across_batches(db):
         writer.close()
     assert not db.conn().in_transaction
     assert db.equity_series(1, max_points=5) == reference(db, 1, 0, 5)
+
+
+def test_moderate_gaps_use_ordered_keys_for_exact_points_with_bounded_queries(db):
+    # Deliberately decouple rowid, seat and timestamp order, including keys
+    # beyond the exact integer range of binary64. Replacements change rowids.
+    db.add_equity(1, [point(seat, i / 8, i / 3) for i in reversed(range(10081))
+                      for seat in ("a", "b")])
+    db.add_equity(1, [point("b", 0, -3.125), point("a", 1260, -0.125)])
+    db.add_equity(2, [point("a", 0, 999)])
+    conn = db.conn()
+    conn.execute("UPDATE equity_snapshots SET rowid=? WHERE competition_id=1 AND trader_id='a' AND ts=0",
+                 (2**63 - 1,))
+    conn.execute("PRAGMA reverse_unordered_selects=ON")
+    json_available = any(r[0] == "json_each" for r in conn.execute("PRAGMA module_list"))
+    expected = reference(db, 1, 0, 1500)
+    statements = []
+    conn.set_trace_callback(lambda sql: statements.append(sql[:64]))
+    try:
+        assert list(db.equity_series(1, 0, 1500).items()) == list(expected.items())
+    finally:
+        conn.set_trace_callback(None)
+    if json_available:
+        assert len(statements) < 16
+    for since in (0.125, 73.125, 391.75, 996.0):
+        assert db.equity_series(1, since, 1500) == reference(db, 1, since, 1500)
+
+
+def test_key_selection_falls_back_without_json_extension(db):
+    db.add_equity(1, [point("a", i, i / 3) for i in range(1500)])
+    conn = db.conn()
+
+    def no_modules(action, name, *args):
+        if action == sqlite3.SQLITE_PRAGMA and name == "module_list":
+            return sqlite3.SQLITE_IGNORE
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(no_modules)
+    try:
+        for limit in (200, 400, 750):
+            assert db.equity_series(1, 0, limit) == reference(db, 1, 0, limit)
+    finally:
+        conn.set_authorizer(None)
+
+
+def test_selected_rows_survive_a_concurrent_replacement(db):
+    db.add_equity(1, [point("a", i, i) for i in range(1200)])
+    old = reference(db, 1, 0, 200)
+    writer = Database(db.path)
+    commits = []
+
+    def replace(sql):
+        if not commits and sql.startswith("SELECT ts, equity"):
+            writer.add_equity(1, [point("a", 0, -1.5), point("a", 1199, -2.5)])
+            commits.append(True)
+
+    db.conn().set_trace_callback(replace)
+    try:
+        assert db.equity_series(1, 0, 200) == old
+        assert commits == [True]
+    finally:
+        db.conn().set_trace_callback(None)
+        writer.close()
+    assert db.equity_series(1, 0, 200) == reference(db, 1, 0, 200) != old
 
 
 def test_sparse_read_error_releases_snapshot(db, monkeypatch):
