@@ -31,6 +31,10 @@ log = logging.getLogger("arena.db")
 
 LEGACY_COMPETITION_TIMEZONE = "Asia/Shanghai"
 
+_EQUITY_RANGE = ("SELECT ts, equity FROM equity_snapshots "
+                 "WHERE competition_id=? AND trader_id=? AND ts>=? ORDER BY ts")
+_EQUITY_BATCH = 8
+
 # Walk distinct seat keys using the existing (competition_id, trader_id, ts)
 # index. A DISTINCT scan would visit the entire history even for a one-day view.
 # Use the snapshot keys directly so archived/unregistered seats are included.
@@ -814,10 +818,30 @@ class Database:
                 "WHERE competition_id=?1 AND trader_id=seats.id AND ts>=?2) "
                 "FROM seats WHERE id IS NOT NULL", (comp_id, since),
             )
-            series = {
-                seat: self._equity_points(conn, comp_id, seat, since, count, max_points)
-                for seat, count in counts if count
-            }
+            series = {}
+            sparse = []
+            for seat, count in counts:
+                if not count:
+                    continue
+                # Streaming short gaps is cheaper than a query per point.
+                if count < 4 * max_points:
+                    series[seat] = self._equity_points(conn, comp_id, seat, since, count, max_points)
+                else:
+                    series[seat] = []
+                    sparse.append((seat, count))
+
+            # Snapshots arrive together across seats. Read nearby samples in
+            # turn so SQLite can reuse their pages. Bound the live cursors even
+            # for competitions with many archived seats.
+            for start in range(0, len(sparse), _EQUITY_BATCH):
+                batch = sparse[start:start + _EQUITY_BATCH]
+                outputs = [series[seat] for seat, _ in batch]
+                streams = [self._equity_samples(conn, comp_id, seat, since, count, max_points)
+                           for seat, count in batch]
+                # Each sparse stream includes exactly one additional final point.
+                for points in zip(*streams, strict=True):
+                    for output, point in zip(outputs, points):
+                        output.append(point)
         finally:
             conn.execute("RELEASE chart_read")
         # Preserve the original order of first appearance across uneven histories.
@@ -826,34 +850,34 @@ class Database:
     @staticmethod
     def _equity_points(conn: sqlite3.Connection, comp_id: int, seat: str,
                        since: float, count: int, limit: int) -> List[list]:
-        sql = ("SELECT ts, equity FROM equity_snapshots "
-               "WHERE competition_id=? AND trader_id=? AND ts>=? ORDER BY ts")
+        rows = conn.execute(_EQUITY_RANGE, (comp_id, seat, since))
         if count <= limit:
-            return [[ts, eq] for ts, eq in conn.execute(sql, (comp_id, seat, since))]
+            return [[ts, eq] for ts, eq in rows]
 
         # Preserve int(i * step) exactly, including floating-point rounding.
-        # Stream short gaps: one SQL seek per point costs more than reading
-        # the few intervening rows when a view barely exceeds its budget.
         step = count / limit
         points = []
-        if step < 4:
-            target = 0
-            for i, (ts, equity) in enumerate(conn.execute(sql, (comp_id, seat, since))):
-                if i == target or i == count - 1:
-                    points.append([ts, equity])
-                    target = int(len(points) * step)
-            return points
+        target = 0
+        for i, (ts, equity) in enumerate(rows):
+            if i == target or i == count - 1:
+                points.append([ts, equity])
+                target = int(len(points) * step)
+        return points
 
+    @staticmethod
+    def _equity_samples(conn: sqlite3.Connection, comp_id: int, seat: str,
+                        since: float, count: int, limit: int) -> Iterable[list]:
         # Offset from the last selected timestamp, never from the start of
         # history. SQLite skips intervening index entries without returning them.
+        step = count / limit
         previous = 0
-        sql += " LIMIT 1 OFFSET ?"
+        sql = _EQUITY_RANGE + " LIMIT 1 OFFSET ?"
+        cursor = conn.cursor()
         for i in range(limit + 1):
             target = int(i * step) if i < limit else count - 1
-            since, equity = conn.execute(sql, (comp_id, seat, since, target - previous)).fetchone()
-            points.append([since, equity])
+            since, equity = cursor.execute(sql, (comp_id, seat, since, target - previous)).fetchone()
+            yield [since, equity]
             previous = target
-        return points
 
     def equity_latest_ts(self, comp_id: int) -> Optional[float]:
         """最新权益快照的时间戳（回放竞赛的时间轴与墙钟无关，看板的时间范围以此为基准）。"""

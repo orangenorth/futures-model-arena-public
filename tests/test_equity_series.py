@@ -109,6 +109,59 @@ def test_read_preserves_callers_transaction_and_recovers_on_error(db, monkeypatc
     assert not db.conn().in_transaction
 
 
+def test_chart_sampling_batches_mix_uneven_sparse_and_dense_history(db):
+    # More sparse seats than one batch, plus empty, short and near-cutoff
+    # histories. Tied start times preserve the index's seat order.
+    for i, count in enumerate((0, 1, 7, 8, 27, 28, 29, 34, 50, 86, 101, 111, 125, 150, 220, 245, 411)):
+        db.add_equity(1, [point(f"seat{i:02}", (i % 3) + j * (i + 1) / 8, j - i)
+                          for j in reversed(range(count))])
+    for since in (0, 0.25, 1, 5.5, 50, 900):
+        for limit in (1, 7, 8, 11, 300):
+            expected = reference(db, 1, since, limit)
+            actual = db.equity_series(1, since, limit)
+            assert list(actual.items()) == list(expected.items()), (since, limit)
+
+
+def test_multi_seat_reads_share_snapshot_across_batches(db):
+    db.add_equity(1, [point(f"s{i:02}", j, j) for j in range(100) for i in range(12)])
+    expected = reference(db, 1, 0, 5)
+    writer = Database(db.path)
+    changes = []
+
+    def update_while_sampling(sql):
+        if not changes and sql.startswith("SELECT ts, equity"):
+            writer.add_equity(1, [point("s00", 99, -1), point("s11", 99, -2), point("s11", 100, -3)])
+            changes.append(True)
+
+    try:
+        db.conn().set_trace_callback(update_while_sampling)
+        assert db.equity_series(1, max_points=5) == expected
+        assert changes == [True]
+    finally:
+        db.conn().set_trace_callback(None)
+        writer.close()
+    assert not db.conn().in_transaction
+    assert db.equity_series(1, max_points=5) == reference(db, 1, 0, 5)
+
+
+def test_sparse_read_error_releases_snapshot(db, monkeypatch):
+    db.add_equity(1, [point(seat, i, i) for i in range(100) for seat in ("a", "b")])
+    original = db._equity_samples
+
+    def interrupted(conn, comp_id, seat, *args):
+        for index, sample in enumerate(original(conn, comp_id, seat, *args)):
+            if seat == "b" and index == 2:
+                raise RuntimeError("interrupted sample")
+            yield sample
+
+    with monkeypatch.context() as context:
+        context.setattr(db, "_equity_samples", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted sample"):
+            db.equity_series(1, max_points=5)
+    assert not db.conn().in_transaction
+    assert db.equity_series(1, max_points=5) == reference(db, 1, 0, 5)
+
+
 def test_sparse_charts_return_bounded_rows_and_recent_queries_skip_old_history(db):
     db.add_equity(1, [point(seat, ts, ts + 1) for ts in range(5000) for seat in ("a", "b")])
     conn = db.conn()
