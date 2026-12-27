@@ -248,6 +248,44 @@ def test_shared_snapshot_reads_preserve_seat_order_values_and_ordinals(db, limit
     check()
 
 
+def test_segmented_equity_reads_resume_at_each_seats_selected_boundary(db, monkeypatch):
+    # Force several chunks with a fractional stride and interleaved seats.
+    monkeypatch.setattr("arena.db._EQUITY_KEY_LIMIT", 512)
+    seats = ("z", "a", "b")
+    count, limit = 1913, 123
+    db.add_equity(1, [point(seat, i / 8, j + i / 13)
+                      for i in reversed(range(count)) for j, seat in enumerate(seats)])
+    conn = db.conn()
+    conn.execute("PRAGMA reverse_unordered_selects=ON")
+    # Change an ordinal on a chunk boundary and move just one timestamp
+    # without changing its ordinal. A shared continuation time would skip a row.
+    targets = [int(i * (count / limit)) for i in range(limit)]
+    edge = max(i for i in targets if i < 256)
+    db.add_equity(1, [point("z", edge / 8, -17.25), point("b", targets[35] / 8, -39)])
+    conn.execute("UPDATE equity_snapshots SET ts=ts+0.0625 WHERE trader_id='b' AND ts=?", (edge / 8,))
+    expected = reference(db, 1, 0, limit)
+    queries = []
+    conn.set_trace_callback(lambda sql: queries.append(sql[:220]))
+    try:
+        assert db.equity_series(1, 0, limit) == expected
+    finally:
+        conn.set_trace_callback(None)
+    if any(r[0] == "json_each" for r in conn.execute("PRAGMA module_list")):
+        chunks = [sql for sql in queries if sql.startswith("SELECT group_concat")]
+        assert len(chunks) >= 2 * len(seats)
+        assert all(int(sql.rsplit("LIMIT ", 1)[1].rstrip(")")) <= 256 for sql in chunks)
+        assert len(queries) < limit
+    assert not conn.in_transaction
+
+
+def test_sample_positions_match_the_original_between_one_and_two_strides(db):
+    db.add_equity(1, [point(seat, i, i / 17) for i in range(501) for seat in ("z", "a")])
+    for limit in (251, 299, 499, 500, 501):
+        chart = db.equity_series(1, max_points=limit)
+        assert chart == reference(db, 1, 0, limit)
+        assert chart["a"][-1][0] == 500
+
+
 def test_shared_snapshot_keys_preserve_signed_integer_extremes_and_no_json_fallback(db):
     db.add_equity(1, [point(s, i, i * 2 + j)
                       for i in range(600) for j, s in enumerate(("z", "a", "b"))])
