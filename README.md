@@ -174,6 +174,8 @@ It never publishes a package. Keep its generated report and test copies outside 
 运行 `python run.py --config config/demo.yaml --accelerate --headless --port 8765`，
 打开[本地看板](http://127.0.0.1:8765/)，在「全部」和「1天」之间切换。
 时间窗口以当前竞赛的最新快照为终点。长历史会按席位读取抽样点，无需修改已有数据库。
+同一时刻记录的多席快照通过校验后可以一起读取。若遇到单席补录或时间错位，
+看板会按该席的原始时间顺序核对取点，保留每个席位各自的末点。
 看板每 15 秒刷新一次曲线。数据库没有变化时，同一读取线程可直接复用相同查询的结果。
 追加或修订快照后，下次读取会重新计算。每个线程最多保留 4 份结果，每份不超过 256 KiB。
 较大的查询、事务内读取和 CSV 导出始终直接读库。

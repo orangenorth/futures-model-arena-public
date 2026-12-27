@@ -8,6 +8,7 @@ import re
 import sqlite3
 import threading
 import time
+from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
@@ -835,10 +836,17 @@ class Database:
                 "WHERE competition_id=?1 AND trader_id=seats.id AND ts>=?2) "
                 "FROM seats WHERE id IS NOT NULL", (comp_id, since),
             )
+            # A snapshot normally contains one point per seat at the same
+            # timestamp. Verify the layout before sharing work between seats.
+            batch = counts.fetchmany(_EQUITY_BATCH + 1)
+            if 2 <= len(batch) <= _EQUITY_BATCH and max_points <= _EQUITY_KEY_LIMIT:
+                aligned = self._equity_aligned(conn, comp_id, since, batch, max_points)
+                if aligned is not None:
+                    return dict(sorted(aligned.items(), key=lambda item: item[1][0][0]))
             series = {}
             sparse = []
             has_json_each = None
-            for seat, count in counts:
+            for seat, count in chain(batch, counts):
                 if not count:
                     continue
                 # For moderate gaps, gathering integer keys in one index pass
@@ -874,6 +882,114 @@ class Database:
         # Preserve the original order of first appearance across uneven histories.
         return dict(sorted(series.items(), key=lambda item: item[1][0][0]))
 
+    def _equity_aligned(self, conn: sqlite3.Connection, comp_id: int, since: float,
+                        counts: list, limit: int) -> Optional[Dict[str, List[list]]]:
+        """Read matching snapshots together, with independent reads for outliers."""
+        count = counts[0][1]
+        if not (256 <= count <= _EQUITY_KEY_LIMIT and all(n == count for _, n in counts)):
+            return None
+        sampled = count > limit
+        if sampled and not 2 * limit <= count <= 8 * limit:
+            return None
+        cursor = _equity_cursor(conn)
+        seats = [seat for seat, _ in counts]
+        edge = ("SELECT rowid FROM equity_snapshots WHERE competition_id=?1 "
+                "AND trader_id=?2 AND ts>=?3 ORDER BY ts")
+        bounds = f"SELECT ({edge} LIMIT 1), ({edge} DESC LIMIT 1)"
+        ends = [cursor.execute(bounds, (comp_id, seat, since)).fetchone() for seat in seats]
+        first, last = ends[0]
+        shifts = [lo - first for lo, _ in ends]
+        if max(shifts) - min(shifts) >= len(seats) or any(
+                hi - last != delta for (_, hi), delta in zip(ends, shifts)):
+            return None
+
+        series = dict.fromkeys(seats)
+        joined = dict(zip(seats, shifts))
+        selected = None
+        if sampled:
+            if not any(row[0] == "json_each" for row in conn.execute("PRAGMA module_list")):
+                return None
+            # Equal lengths and endpoints alone cannot rule out interior
+            # backfills. Compare exact integer sequences in timestamp order.
+            # An off-sample replacement leaves selected keys unchanged.
+            keys = None
+            for seat, shift in zip(seats, shifts):
+                ids = cursor.execute(
+                    "SELECT group_concat(rid) FROM (SELECT rowid - ? AS rid FROM equity_snapshots "
+                    "WHERE competition_id=? AND trader_id=? AND ts>=? ORDER BY ts LIMIT ?)",
+                    (shift, comp_id, seat, since, count),
+                ).fetchone()[0]
+                if keys is None:
+                    keys = ids
+                    selected = self._equity_keys(keys, count, limit)
+                elif keys != ids and self._equity_keys(ids, count, limit) != selected:
+                    del joined[seat]
+                    series[seat] = self._equity_selected(conn, comp_id, seat, since, count, limit)
+
+        rows = self._equity_join(cursor, comp_id, since, joined, selected)
+        if len(rows) != (limit + 1 if sampled else count):
+            return None
+        # Matching all distinct timestamps and the count proves equality
+        # for a dense window. A missing time or legacy NULL needs its own read.
+        columns = zip(*rows)
+        if sampled:
+            next(columns)  # JSON array position
+        stamps = next(columns)
+        for seat, points in zip(joined, columns, strict=True):
+            if None in points:
+                fetch = self._equity_selected if sampled else self._equity_points
+                series[seat] = fetch(conn, comp_id, seat, since, count, limit)
+            else:
+                series[seat] = [[ts, eq] for ts, eq in zip(stamps, points)]
+        return series
+
+    @staticmethod
+    def _equity_join(cursor: sqlite3.Cursor, comp_id: int, since: float, joined: dict,
+                     selected: Optional[str]) -> list:
+        # Bind every seat and offset as data. Only bounded alias numbers are
+        # interpolated. Even nearby rowids must identify the exact snapshot.
+        seats = iter(joined)
+        params = {"cid": comp_id, "seat0": next(seats), "since": since}
+        columns = ["p0.ts", "p0.equity"]
+        if selected is None:
+            source = "equity_snapshots AS p0"
+            tail = "WHERE p0.competition_id=:cid AND p0.trader_id=:seat0 AND p0.ts>=:since ORDER BY p0.ts"
+        else:
+            params["keys"] = selected
+            columns.insert(0, "k.key")
+            source = "json_each(:keys) AS k CROSS JOIN equity_snapshots AS p0 ON p0.rowid=k.value"
+            tail = ""
+        joins = []
+        for i, seat in enumerate(seats, 1):
+            params[f"seat{i}"] = seat
+            params[f"shift{i}"] = joined[seat]
+            value = f"p{i}.equity"
+            if selected is None:
+                # A replacement may move just one row. Resolve that point
+                # by its timestamp without reading the whole window again.
+                value = (f"COALESCE({value}, (SELECT equity FROM equity_snapshots "
+                         f"WHERE competition_id=:cid AND trader_id=:seat{i} AND ts=p0.ts))")
+            columns.append(value)
+            joins.append(
+                f"LEFT JOIN equity_snapshots AS p{i} ON p{i}.rowid=p0.rowid+:shift{i} "
+                f"AND p{i}.competition_id=:cid AND p{i}.trader_id=:seat{i} AND p{i}.ts=p0.ts"
+            )
+        query = f"SELECT {', '.join(columns)} FROM {source} {' '.join(joins)} {tail}"
+        rows = cursor.execute(query, params).fetchall()
+        if selected is not None:
+            # Restore ordinal order even with reverse_unordered_selects. This
+            # avoids building a SQLite temporary B-tree for the joined values.
+            rows.sort(key=lambda row: row[0])
+        return rows
+
+    @staticmethod
+    def _equity_keys(keys: str, count: int, limit: int) -> str:
+        ids = keys.split(",")
+        step = count / limit
+        chosen = [ids[int(i * step)] for i in range(limit)]
+        chosen.append(ids[-1])
+        return "[" + ",".join(chosen) + "]"
+
     @staticmethod
     def _equity_selected(conn: sqlite3.Connection, comp_id: int, seat: str,
                          since: float, count: int, limit: int) -> List[list]:
@@ -884,16 +1000,13 @@ class Database:
             "SELECT group_concat(rid) FROM (SELECT rowid AS rid FROM equity_snapshots "
             "WHERE competition_id=? AND trader_id=? AND ts>=? ORDER BY ts LIMIT ?)",
             (comp_id, seat, since, count),
-        ).fetchone()[0].split(",")
-        step = count / limit
-        chosen = [ids[int(i * step)] for i in range(limit)]
-        chosen.append(ids[-1])
+        ).fetchone()[0]
         # Bind one array of SQLite-generated integer keys. Only the selected
         # table rows are fetched, retaining the original REAL values and order.
         rows = cursor.execute(
             "SELECT ts, equity FROM json_each(?) AS chosen CROSS JOIN equity_snapshots AS e "
             "ON e.rowid=chosen.value ORDER BY chosen.key",
-            ("[" + ",".join(chosen) + "]",),
+            (Database._equity_keys(ids, count, limit),),
         )
         return [[ts, eq] for ts, eq in rows]
 
