@@ -418,11 +418,15 @@ def competition_timezone(comp: Optional[dict]) -> Optional[str]:
 
 
 class Database:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, read_only: bool = False):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._read_only = read_only
         self._local = threading.local()
         self._write_lock = threading.RLock()
+        if read_only:
+            # An export must not create a database or migrate its schema.
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.conn() as c:
             c.executescript(SCHEMA)
             self._migrate_md_bars(c)
@@ -534,10 +538,12 @@ class Database:
     def conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "conn", None)
         if c is None:
-            c = sqlite3.connect(str(self.path), timeout=30, check_same_thread=False, isolation_level=None)
+            target = self.path.resolve().as_uri() + "?mode=ro" if self._read_only else str(self.path)
+            c = sqlite3.connect(target, uri=self._read_only, timeout=30, check_same_thread=False, isolation_level=None)
             c.row_factory = sqlite3.Row
-            c.execute("PRAGMA journal_mode=WAL")
-            c.execute("PRAGMA synchronous=NORMAL")
+            if not self._read_only:
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("PRAGMA synchronous=NORMAL")
             c.execute("PRAGMA busy_timeout=30000")
             c.execute("PRAGMA foreign_keys=ON")
             self._local.conn = c
@@ -547,13 +553,16 @@ class Database:
         c = getattr(self._local, "conn", None)
         if c is not None:
             try:
-                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                if not self._read_only:
+                    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error:
                 pass
             c.close()
             self._local.conn = None
 
     def checkpoint(self):
+        if self._read_only:
+            return
         with self._write_lock:
             try:
                 self.conn().execute("PRAGMA wal_checkpoint(PASSIVE)")
