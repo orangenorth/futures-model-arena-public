@@ -34,6 +34,7 @@ LEGACY_COMPETITION_TIMEZONE = "Asia/Shanghai"
 _EQUITY_RANGE = ("SELECT ts, equity FROM equity_snapshots "
                  "WHERE competition_id=? AND trader_id=? AND ts>=? ORDER BY ts")
 _EQUITY_BATCH = 8
+_EQUITY_KEY_LIMIT = 16384
 
 # Walk distinct seat keys using the existing (competition_id, trader_id, ts)
 # index. A DISTINCT scan would visit the entire history even for a one-day view.
@@ -47,6 +48,15 @@ WITH RECURSIVE seats(id) AS (
     FROM seats WHERE id IS NOT NULL
 )
 """
+
+
+def _equity_cursor(conn: sqlite3.Connection) -> sqlite3.Cursor:
+    """Point queries only unpack tuples. Keep any caller-supplied row factory."""
+    cursor = conn.cursor()
+    if cursor.row_factory is sqlite3.Row:
+        cursor.row_factory = None
+    return cursor
+
 
 # The database retains the internal error code for local diagnostics, but the
 # browser may only receive one of these fixed, non-sensitive categories.
@@ -803,7 +813,8 @@ class Database:
                 [(comp_id, p.trader_id, p.ts, p.equity, p.cash, p.margin_used, p.unrealized) for p in pts],
             )
 
-    def equity_series(self, comp_id: int, since: float = 0, max_points: int = 2000) -> Dict[str, List[list]]:
+    def equity_series(self, comp_id: int, since: float = 0, max_points: int = 2000,
+                      *, range_sec: float = 0) -> Dict[str, List[list]]:
         """Sample each seat by row position and always preserve its last point."""
         if max_points < 1:
             raise ValueError("max_points must be positive")
@@ -812,6 +823,12 @@ class Database:
         # during an engine write. A savepoint also works inside a caller's transaction.
         conn.execute("SAVEPOINT chart_read")
         try:
+            # The window ends at the last recorded tick, including in replay.
+            # Pin that tick and the sampled rows to the same committed history.
+            if range_sec > 0:
+                latest = self.equity_latest_ts(comp_id)
+                if latest is not None:
+                    since = max(since, latest - range_sec)
             counts = conn.execute(
                 _EQUITY_SEATS +
                 "SELECT id, (SELECT COUNT(*) FROM equity_snapshots "
@@ -820,9 +837,19 @@ class Database:
             )
             series = {}
             sparse = []
+            has_json_each = None
             for seat, count in counts:
                 if not count:
                     continue
+                # For moderate gaps, gathering integer keys in one index pass
+                # costs less than a seek per point. Keep the working set bounded
+                # and fall back to the streaming paths on SQLite without JSON.
+                if 256 <= count <= _EQUITY_KEY_LIMIT and 2 * max_points <= count <= 8 * max_points:
+                    if has_json_each is None:
+                        has_json_each = any(row[0] == "json_each" for row in conn.execute("PRAGMA module_list"))
+                    if has_json_each:
+                        series[seat] = self._equity_selected(conn, comp_id, seat, since, count, max_points)
+                        continue
                 # Streaming short gaps is cheaper than a query per point.
                 if count < 4 * max_points:
                     series[seat] = self._equity_points(conn, comp_id, seat, since, count, max_points)
@@ -848,9 +875,32 @@ class Database:
         return dict(sorted(series.items(), key=lambda item: item[1][0][0]))
 
     @staticmethod
+    def _equity_selected(conn: sqlite3.Connection, comp_id: int, seat: str,
+                         since: float, count: int, limit: int) -> List[list]:
+        # The ordered subquery walks only the covering primary-key index.
+        # rowids are opaque: replacements and backfills can reorder them.
+        cursor = _equity_cursor(conn)
+        ids = cursor.execute(
+            "SELECT group_concat(rid) FROM (SELECT rowid AS rid FROM equity_snapshots "
+            "WHERE competition_id=? AND trader_id=? AND ts>=? ORDER BY ts LIMIT ?)",
+            (comp_id, seat, since, count),
+        ).fetchone()[0].split(",")
+        step = count / limit
+        chosen = [ids[int(i * step)] for i in range(limit)]
+        chosen.append(ids[-1])
+        # Bind one array of SQLite-generated integer keys. Only the selected
+        # table rows are fetched, retaining the original REAL values and order.
+        rows = cursor.execute(
+            "SELECT ts, equity FROM json_each(?) AS chosen CROSS JOIN equity_snapshots AS e "
+            "ON e.rowid=chosen.value ORDER BY chosen.key",
+            ("[" + ",".join(chosen) + "]",),
+        )
+        return [[ts, eq] for ts, eq in rows]
+
+    @staticmethod
     def _equity_points(conn: sqlite3.Connection, comp_id: int, seat: str,
                        since: float, count: int, limit: int) -> List[list]:
-        rows = conn.execute(_EQUITY_RANGE, (comp_id, seat, since))
+        rows = _equity_cursor(conn).execute(_EQUITY_RANGE, (comp_id, seat, since))
         if count <= limit:
             return [[ts, eq] for ts, eq in rows]
 
@@ -872,7 +922,7 @@ class Database:
         step = count / limit
         previous = 0
         sql = _EQUITY_RANGE + " LIMIT 1 OFFSET ?"
-        cursor = conn.cursor()
+        cursor = _equity_cursor(conn)
         for i in range(limit + 1):
             target = int(i * step) if i < limit else count - 1
             since, equity = cursor.execute(sql, (comp_id, seat, since, target - previous)).fetchone()
