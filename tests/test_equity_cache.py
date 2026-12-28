@@ -491,3 +491,135 @@ def test_unselected_irregular_value_does_not_enter_a_numeric_window(short_chart,
     # Regular calls still return the mutable, detached list representation.
     plain = db.equity_series(3, max_points=901)
     assert type(plain) is dict and plain["a"][1] == [4, unseen]
+
+
+@pytest.fixture
+def new_chart(dashboard):
+    engine, _, chart, calls = dashboard
+    engine.comp_id = 8
+    db = engine.db
+    with closing(Database(db.path)) as writer:
+        writer.add_equity(8, [EquityPoint(seat, i * 2, 1200.5 + i + j, 1, 0, 0)
+                              for i in range(1, 513) for j, seat in enumerate(("z", "a"))])
+        db.close()
+
+        def expected(limit, start=0):
+            raw = writer.conn().execute(
+                "SELECT trader_id, ts, equity FROM equity_snapshots "
+                "WHERE competition_id=8 AND ts>=? ORDER BY ts, trader_id", (start,))
+            groups = {}
+            for seat, ts, equity in raw:
+                groups.setdefault(seat, []).append([ts, equity])
+            for seat, points in groups.items():
+                if len(points) > limit:
+                    step = len(points) / limit
+                    groups[seat] = [points[int(i * step)] for i in range(limit)] + [points[-1]]
+            return JSONResponse({"series": groups, "initial_cash": engine.initial_cash}).body
+
+        yield db, writer, chart, calls, expected
+
+
+def append_tick(writer, time):
+    writer.add_equity(8, [EquityPoint(seat, time, time + j + 0.25, 1, 0, 0)
+                          for j, seat in enumerate(("z", "a"))])
+
+
+@pytest.mark.parametrize("limit", [256, 399, 510, 511, 512, 800])
+def test_first_append_only_fetches_the_missing_ordinals(new_chart, monkeypatch, limit):
+    db, writer, chart, calls, expected = new_chart
+    fetch = db._equity_join
+    seen = []
+
+    def measured(*args, **kw):
+        rows = fetch(*args, **kw)
+        seen.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(db, "_equity_join", measured)
+    assert chart(limit=limit).body == expected(limit)
+    assert chart(limit=limit).body == expected(limit) and len(calls) == 1
+    assert seen == [min(limit + 1, 512)]
+    append_tick(writer, 1026)
+    assert chart(limit=280).body == expected(280)
+    assert seen[1:] == ([511 - limit] if limit < 511 else [])
+    append_tick(writer, 1028)
+    assert chart(since=6, limit=800).body == expected(800, 6)
+    assert seen[1:] == ([511 - limit] if limit < 511 else [])
+    assert not db.conn().in_transaction
+
+
+@pytest.mark.parametrize("kind", ["moved", "missing", "other_clock", "bad_cell", "outside", "backfill",
+                                  "replaced", "two_commits", "trigger", "reopen"])
+def test_first_refresh_respects_unaligned_or_changed_history(new_chart, kind):
+    db, writer, chart, _, expected = new_chart
+    conn = writer.conn()
+    if kind == "moved":
+        writer.add_equity(8, [EquityPoint("a", 4, -901.25, 1, 0, 0)])
+    if kind == "missing":
+        conn.execute("DELETE FROM equity_snapshots WHERE competition_id=8 AND trader_id='z' AND ts=4")
+    if kind == "other_clock":
+        conn.execute("UPDATE equity_snapshots SET ts=5 WHERE competition_id=8 AND trader_id='z' AND ts=4")
+    if kind == "bad_cell":
+        conn.execute("UPDATE equity_snapshots SET equity='legacy' WHERE competition_id=8 AND ts=4")
+    if kind == "trigger":
+        conn.execute("CREATE TRIGGER on_tick AFTER INSERT ON equity_snapshots BEGIN "
+                     "UPDATE equity_snapshots SET equity=-7.125 WHERE competition_id=8 AND ts=2; END")
+    assert chart(limit=256).body == expected(256)
+    if kind == "outside":
+        conn.execute("UPDATE equity_snapshots SET equity=-689.25 WHERE competition_id=8 AND ts=2")
+    if kind == "reopen":
+        db.close()
+    if kind == "two_commits":
+        append_tick(writer, 1026)
+    append_tick(writer, {"backfill": 3, "replaced": 4}.get(kind, 1028))
+    assert chart(limit=900).body == expected(900)
+    append_tick(writer, 1030)
+    assert chart(limit=415).body == expected(415)
+
+
+def test_existing_implicit_wal_reader_never_certifies_an_old_sample(new_chart):
+    db, writer, chart, _, expected = new_chart
+    prior = expected(256)
+    reader = db.conn()
+    with closing(reader.execute("SELECT ts FROM equity_snapshots ORDER BY rowid")) as held:
+        assert held.fetchone() and not reader.in_transaction
+        writer.conn().execute("UPDATE equity_snapshots SET equity=-12.25 WHERE competition_id=8 AND ts=2")
+        assert chart(limit=256).body == prior
+    append_tick(writer, 1026)
+    assert chart(limit=800).body == expected(800)
+
+
+def test_new_reader_detects_change_between_observations(new_chart, monkeypatch):
+    db, writer, chart, _, expected = new_chart
+    prior = expected(256)
+    latest = db.equity_latest_ts
+
+    def edit_after_snapshot(comp_id):
+        result = latest(comp_id)
+        writer.conn().execute("UPDATE equity_snapshots SET equity=-55.125 WHERE competition_id=8 AND ts=2")
+        return result
+
+    monkeypatch.setattr(db, "equity_latest_ts", edit_after_snapshot)
+    assert chart(limit=256, window=1200).body == prior
+    append_tick(writer, 1026)
+    assert chart(limit=800).body == expected(800)
+
+
+def test_append_during_first_gap_read_is_seen_only_by_the_next_request(new_chart, monkeypatch):
+    db, writer, chart, _, expected = new_chart
+    assert chart(limit=256).body == expected(256)
+    append_tick(writer, 1026)
+    prior = expected(800)
+    original = db._equity_join
+    seen = []
+
+    def append(*args, **kwargs):
+        if not seen:
+            append_tick(writer, 1028)
+            seen.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(db, "_equity_join", append)
+    assert chart(limit=800).body == prior and seen
+    assert chart(limit=800).body == expected(800)
+    assert not db.conn().in_transaction

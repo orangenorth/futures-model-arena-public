@@ -11,10 +11,11 @@ import time
 from bisect import bisect_right
 from contextlib import contextmanager
 from itertools import chain
+from operator import itemgetter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
-from .equity_window import EquityChanges, EquityWindow
+from .equity_window import DeferredRows, EquityChanges, EquityWindow, Revision
 from .models import Account, Decision, EquityPoint, Position, Trade
 from .research_scan import (
     PUBLIC_SCAN_OUTCOMES,
@@ -846,8 +847,14 @@ class Database:
             else:
                 self._equity_changes.committed(c, ticket)
 
+    def chart_reader(self) -> tuple[sqlite3.Connection, bool]:
+        """Return the dashboard connection and whether it was opened for this request."""
+        fresh = getattr(self._local, "conn", None) is None
+        return self.conn(), fresh
+
     def equity_series(self, comp_id: int, since: float = 0, max_points: int = 2000,
-                      *, range_sec: float = 0, _window: Optional[EquityWindow] = None) -> Dict[str, List[list]]:
+                      *, range_sec: float = 0, _window: Optional[EquityWindow] = None,
+                      _fresh_reader: bool = False) -> Dict[str, List[list]]:
         """Sample each seat by row position and always preserve its last point."""
         if max_points < 1:
             raise ValueError("max_points must be positive")
@@ -857,7 +864,7 @@ class Database:
         # Bracket the first read with the observer. On a race we simply use
         # the original queries on this same transaction's pinned snapshot.
         use_window = _window is not None and not conn.in_transaction and 256 <= max_points <= 4096
-        revision = self._equity_changes.snapshot() if use_window else None
+        revision = self._equity_changes.snapshot(start=_fresh_reader) if use_window else None
         conn.execute("SAVEPOINT chart_read")
         try:
             # The window ends at the last recorded tick, including in replay.
@@ -881,27 +888,44 @@ class Database:
                           "WHERE competition_id=?1 AND trader_id=seats.id AND ts>=?2) "
                           "FROM seats WHERE id>?3")
             args = (comp_id, since, first)
-            # A cold request, an untracked commit or a larger chart keeps the
-            # regular sampling path. Arm one potential update for short views.
+            # Only a reader opened for this request is known not to have
+            # a cursor still holding an older, implicit WAL read transaction.
+            seed = None
             if (use_window and 256 <= count <= min(4 * max_points, _EQUITY_KEY_LIMIT)
-                    and self._equity_changes.snapshot(arm=True) is revision
-                    and revision is not None and revision.parent is not None):
-                small = [(first, count), *conn.execute(count_rest + " LIMIT ?4", (*args, _EQUITY_BATCH))]
-                if len(small) <= _EQUITY_BATCH and sum(n for _, n in small) <= _EQUITY_KEY_LIMIT:
-                    result = _window.read(_equity_cursor(conn), revision, comp_id, since, small,
-                                          max_points, _EQUITY_RANGE, self._equity_positions,
-                                          self._equity_aligned)
-                    if result is not None:
-                        return result
+                    and self._equity_changes.snapshot(arm=True) is revision and revision is not None):
+                if _fresh_reader:
+                    high = conn.execute("SELECT MAX(rowid) FROM equity_snapshots").fetchone()[0]
+                    if high is not None:
+                        seed = Revision(revision.token, last_id=high)
+                source = seed
+                if not _fresh_reader and revision.parent is not None:
+                    source = revision
+                if source is not None and (seed is None or count <= max_points):
+                    small = [(first, count), *conn.execute(count_rest + " LIMIT ?4", (*args, _EQUITY_BATCH))]
+                    if len(small) <= _EQUITY_BATCH and sum(n for _, n in small) <= _EQUITY_KEY_LIMIT:
+                        result = _window.read(_equity_cursor(conn), source, comp_id, since, small,
+                                              max_points, _EQUITY_RANGE, self._equity_positions,
+                                              self._equity_aligned, self._equity_join)
+                        if result is not None:
+                            return result
             single = 256 <= count <= _EQUITY_KEY_LIMIT and max_points < count <= 32 * max_points
             if single:
                 seats = [first] + [s for (s,) in conn.execute(
                     _EQUITY_SEATS + "SELECT id FROM seats WHERE id>?2 LIMIT ?3",
                     (comp_id, first, _EQUITY_BATCH))]
                 if 2 <= len(seats) <= _EQUITY_BATCH:
-                    aligned = self._equity_aligned(conn, comp_id, since, seats, count, max_points)
+                    deferred = None
+                    if seed is not None and count * len(seats) <= _EQUITY_KEY_LIMIT:
+                        deferred = DeferredRows()
+                        aligned = self._equity_aligned(conn, comp_id, since, seats, count, max_points,
+                                                       deferred=deferred)
+                    else:
+                        aligned = self._equity_aligned(conn, comp_id, since, seats, count, max_points)
                     if aligned is not None:
-                        return dict(sorted(aligned.items(), key=lambda item: item[1][0][0]))
+                        ordered = dict(sorted(aligned.items(), key=lambda item: item[1][0][0]))
+                        if deferred is not None:
+                            return _window.seed(seed, comp_id, since, ordered, deferred)
+                        return ordered
 
             counts = conn.execute(count_rest, args)
             batch = [(first, count), *counts.fetchmany(_EQUITY_BATCH)]
@@ -983,7 +1007,7 @@ class Database:
 
     def _equity_aligned(self, conn: sqlite3.Connection, comp_id: int, since: float,
                         seats: list, count: int, limit: int, *,
-                        check_column=None) -> Optional[Dict[str, List[list]]]:
+                        check_column=None, deferred=None) -> Optional[Dict[str, List[list]]]:
         """Read matching snapshots together, with independent reads for outliers."""
         if not 256 <= count <= _EQUITY_GROUP_LIMIT:
             return None
@@ -1013,7 +1037,7 @@ class Database:
         if sampled:
             if not any(row[0] == "json_each" for row in conn.execute("PRAGMA module_list")):
                 return None
-            keys = self._equity_group_keys(cursor, comp_id, since, joined, count, limit, last)
+            keys = self._equity_group_keys(cursor, comp_id, since, joined, count, limit, last, deferred)
             if keys is None:
                 return None
             selected = keys[seats[0]]
@@ -1029,13 +1053,17 @@ class Database:
         # Matching all distinct timestamps and the count proves equality
         # for a dense window. A missing time or legacy NULL needs its own read.
         # Release the intermediate row tuples before allocating chart pairs.
-        columns = list(zip(*rows))
+        columns = [tuple(map(itemgetter(i), rows)) for i in range(len(rows[0]))]
         del rows
         stamp_index = 1 if sampled else 0  # Skip the JSON array position.
         stamps = columns[stamp_index]
+        if deferred is not None:
+            deferred.check(stamps)
         if check_column is not None and not check_column(stamps):
             return None
         for seat, points in zip(joined, columns[stamp_index + 1:], strict=True):
+            if deferred is not None:
+                deferred.check(points)
             if check_column is not None:
                 if not check_column(points):
                     return None
@@ -1050,7 +1078,7 @@ class Database:
 
     @staticmethod
     def _equity_group_keys(cursor: sqlite3.Cursor, comp_id: int, since: float, shifts: dict,
-                           count: int, limit: int, last: int) -> Optional[Dict[str, str]]:
+                           count: int, limit: int, last: int, deferred=None) -> Optional[Dict[str, str]]:
         """Compare exact sample ordinals, even after interior backfills."""
         targets = Database._equity_positions(count, limit)
         starts = dict.fromkeys(shifts, since)
@@ -1090,6 +1118,13 @@ class Database:
                             values[i] for i in Database._equity_positions(len(values), limit)]
                     else:
                         return None
+                    if deferred is not None:
+                        # Seed only when every seat has exactly the same full
+                        # key vector after normalization, not just equal samples.
+                        if reference is None and single and len(values) == count:
+                            candidate = values
+                        else:
+                            deferred = None
                     del values
                     if reference is None:
                         reference, shared = ids, picks
@@ -1104,6 +1139,8 @@ class Database:
                     ).fetchone()[0]
             offset += size
             index = end
+        if deferred is not None:
+            deferred.capture(candidate, targets, shifts)
         return {seat: "[" + ",".join(ids) + "]" for seat, ids in chosen.items()}
 
     @staticmethod
