@@ -430,12 +430,13 @@ def test_short_rebuild_uses_verified_points_before_sampling(short_chart, monkeyp
     calls = []
     grouped = db._equity_aligned
 
-    def traced(conn, comp_id, since, seats, count, limit):
+    def traced(conn, comp_id, since, seats, count, limit, *, check_column=None):
         if count == limit:
+            assert check_column is not None
             calls.append((tuple(seats), count))
             if interior == "unavailable":
                 return None
-        return grouped(conn, comp_id, since, seats, count, limit)
+        return grouped(conn, comp_id, since, seats, count, limit, check_column=check_column)
 
     monkeypatch.setattr(db, "_equity_aligned", traced)
     if interior == "replaced":
@@ -460,3 +461,33 @@ def test_short_rebuild_uses_verified_points_before_sampling(short_chart, monkeyp
     verify(limit=301)
     assert not calls
     verify(limit=900)
+
+
+def test_retained_column_has_the_same_numeric_rules_as_response_pairs():
+    from arena.equity_window import _numeric_column, numeric_pairs
+
+    for edge in (1e-4, 1e16):
+        for sign in (-1, 1):
+            n = sign * edge
+            for value in (math.nextafter(n, -math.inf), n, math.nextafter(n, math.inf)):
+                assert _numeric_column([1.0, value]) == numeric_pairs([[1.0, value]])
+    for value in (0.0, -0.0, 1, True, None, Decimal("5.0"), "1", math.nan, math.inf, -math.inf):
+        assert not _numeric_column([1.0, value])
+
+
+@pytest.mark.parametrize("unseen", [1e-9, "legacy", -1e16])
+def test_unselected_irregular_value_does_not_enter_a_numeric_window(short_chart, unseen):
+    db, writer, _, verify = short_chart
+    # Ordinal 1 is not visible with the first limit. An in-place update
+    # leaves row order and seat lengths unchanged.
+    writer.conn().execute(
+        "UPDATE equity_snapshots SET equity=? WHERE competition_id=3 AND trader_id='a' AND ts=4", (unseen,))
+    writer.conn().commit()
+    verify()
+    writer.add_equity(3, [EquityPoint("a", 1442, 25.5, 1, 0, 0)])
+    verify(limit=301)
+    writer.add_equity(3, [EquityPoint(seat, 1444, 27.5, 1, 0, 0) for seat in ("z", "a")])
+    verify(limit=901)
+    # Regular calls still return the mutable, detached list representation.
+    plain = db.equity_series(3, max_points=901)
+    assert type(plain) is dict and plain["a"][1] == [4, unseen]

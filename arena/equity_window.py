@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from dataclasses import dataclass
 from math import isfinite
+from operator import itemgetter
 from pathlib import Path
 import sqlite3
 import threading
@@ -154,6 +155,15 @@ def numeric_pairs(points):
     return True
 
 
+def _numeric_column(values):
+    # Match numeric_pairs on a dense column. Timestamp values are shared
+    # across seats, so the join needs to check that column only once.
+    for value in values:
+        if type(value) is not float or not (1e-4 <= value < 1e16 or -1e16 < value <= -1e-4):
+            return False
+    return True
+
+
 class EquityWindow:
     """One private chart window. Direct series callers always get fresh lists."""
 
@@ -191,7 +201,8 @@ class EquityWindow:
         if start == since and aligned is not None and len(counts) > 1:
             length = counts[0][1]
             if length and all(n == length for _, n in counts):
-                grouped = aligned(cursor.connection, comp_id, since, [seat for seat, _ in counts], length, length)
+                grouped = aligned(cursor.connection, comp_id, since, [seat for seat, _ in counts],
+                                  length, length, check_column=_numeric_column)
 
         numeric = True
         series, selected, indices = {}, {}, {}
@@ -202,7 +213,8 @@ class EquityWindow:
                 suffix = grouped[seat]
             else:
                 suffix = [[ts, eq] for ts, eq in cursor.execute(query, (comp_id, seat, start))]
-            numeric = numeric and type(seat) is str and seat.isascii() and numeric_pairs(suffix)
+            numeric = (numeric and type(seat) is str and seat.isascii()
+                       and (grouped is not None or numeric_pairs(suffix)))
             if start > since and seat in self.points:
                 old = self.points[seat]
                 points = old[bisect_left(old, [since]):bisect_left(old, [start])]
@@ -216,8 +228,10 @@ class EquityWindow:
                 selected[seat] = points
             else:
                 if count not in indices:
-                    indices[count] = positions(count, limit)
-                selected[seat] = [points[i] for i in indices[count]]
+                    # The sampler always returns the regular ordinals plus
+                    # the final point. Reuse one gather operation per length.
+                    indices[count] = itemgetter(*positions(count, limit))
+                selected[seat] = list(indices[count](points))
         ordered = sorted(selected.items(), key=lambda item: item[1][0][0])
         if not numeric:
             return dict(ordered)

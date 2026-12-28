@@ -982,11 +982,16 @@ class Database:
             previous = target
 
     def _equity_aligned(self, conn: sqlite3.Connection, comp_id: int, since: float,
-                        seats: list, count: int, limit: int) -> Optional[Dict[str, List[list]]]:
+                        seats: list, count: int, limit: int, *,
+                        check_column=None) -> Optional[Dict[str, List[list]]]:
         """Read matching snapshots together, with independent reads for outliers."""
         if not 256 <= count <= _EQUITY_GROUP_LIMIT:
             return None
         sampled = count > limit
+        # A retained window needs proof for every cell, including points
+        # that are not selected yet but may become visible after an append.
+        if check_column is not None and sampled:
+            return None
         if sampled and (count > 32 * limit or limit > _EQUITY_KEY_LIMIT // 2):
             return None
         cursor = _equity_cursor(conn)
@@ -1028,14 +1033,19 @@ class Database:
         del rows
         stamp_index = 1 if sampled else 0  # Skip the JSON array position.
         stamps = columns[stamp_index]
+        if check_column is not None and not check_column(stamps):
+            return None
         for seat, points in zip(joined, columns[stamp_index + 1:], strict=True):
-            if None in points:
+            if check_column is not None:
+                if not check_column(points):
+                    return None
+            elif None in points:
                 if sampled:
                     series[seat] = self._equity_key_rows(cursor, selected, joined[seat])
                 else:
                     series[seat] = self._equity_points(conn, comp_id, seat, since, count, limit)
-            else:
-                series[seat] = [[ts, eq] for ts, eq in zip(stamps, points)]
+                continue
+            series[seat] = [[ts, eq] for ts, eq in zip(stamps, points)]
         return series
 
     @staticmethod
