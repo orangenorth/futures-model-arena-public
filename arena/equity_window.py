@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from dataclasses import dataclass
 from math import isfinite
+from operator import itemgetter
 from pathlib import Path
 import sqlite3
 import threading
@@ -154,6 +155,15 @@ def numeric_pairs(points):
     return True
 
 
+def _numeric_column(values):
+    # Match numeric_pairs on a dense column. Timestamp values are shared
+    # across seats, so the join needs to check that column only once.
+    for value in values:
+        if type(value) is not float or not (1e-4 <= value < 1e16 or -1e16 < value <= -1e-4):
+            return False
+    return True
+
+
 class EquityWindow:
     """One private chart window. Direct series callers always get fresh lists."""
 
@@ -177,25 +187,40 @@ class EquityWindow:
             return None
         return min(ts for _, ts in rows)
 
-    def read(self, cursor, revision, comp_id, since, counts, limit, query, positions):
+    def read(self, cursor, revision, comp_id, since, counts, limit, query, positions, aligned=None):
         dirty = self._dirty_since(cursor, revision, comp_id, since)
         # The reader must see the attested insertion, including when a caller
         # has an open cursor on an earlier WAL snapshot.
         if dirty is None and cursor.execute("SELECT MAX(rowid) FROM equity_snapshots").fetchone()[0] != revision.last_id:
             return None
         start = since if dirty is None else max(since, dirty)
+        # On a full rebuild, reuse the database's checked, unsampled join.
+        # Equal lengths alone do not prove alignment. The helper checks seat
+        # keys and timestamps and reads moved or missing points separately.
+        grouped = None
+        if start == since and aligned is not None and len(counts) > 1:
+            length = counts[0][1]
+            if length and all(n == length for _, n in counts):
+                grouped = aligned(cursor.connection, comp_id, since, [seat for seat, _ in counts],
+                                  length, length, check_column=_numeric_column)
+
         numeric = True
         series, selected, indices = {}, {}, {}
         for seat, count in counts:
             if not count:
                 continue
-            points = []
+            if grouped is not None:
+                suffix = grouped[seat]
+            else:
+                suffix = [[ts, eq] for ts, eq in cursor.execute(query, (comp_id, seat, start))]
+            numeric = (numeric and type(seat) is str and seat.isascii()
+                       and (grouped is not None or numeric_pairs(suffix)))
             if start > since and seat in self.points:
                 old = self.points[seat]
                 points = old[bisect_left(old, [since]):bisect_left(old, [start])]
-            suffix = [[ts, eq] for ts, eq in cursor.execute(query, (comp_id, seat, start))]
-            numeric = numeric and type(seat) is str and seat.isascii() and numeric_pairs(suffix)
-            points.extend(suffix)
+                points.extend(suffix)
+            else:
+                points = suffix
             if len(points) != count:
                 return None
             series[seat] = points
@@ -203,8 +228,10 @@ class EquityWindow:
                 selected[seat] = points
             else:
                 if count not in indices:
-                    indices[count] = positions(count, limit)
-                selected[seat] = [points[i] for i in indices[count]]
+                    # The sampler always returns the regular ordinals plus
+                    # the final point. Reuse one gather operation per length.
+                    indices[count] = itemgetter(*positions(count, limit))
+                selected[seat] = list(indices[count](points))
         ordered = sorted(selected.items(), key=lambda item: item[1][0][0])
         if not numeric:
             return dict(ordered)
