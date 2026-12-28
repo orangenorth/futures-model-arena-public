@@ -422,3 +422,41 @@ def test_multiple_commits_and_reader_reopen_discard_the_prefix(short_chart):
     writer.add_equity(3, [EquityPoint("z", 1446, -18.375, 1, 0, 0)])
     assert b"-18.375" in verify()
     assert writer.conn().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("interior", ["aligned", "replaced", "different", "unavailable"])
+def test_short_rebuild_uses_verified_points_before_sampling(short_chart, monkeypatch, interior):
+    db, writer, _, verify = short_chart
+    calls = []
+    grouped = db._equity_aligned
+
+    def traced(conn, comp_id, since, seats, count, limit):
+        if count == limit:
+            calls.append((tuple(seats), count))
+            if interior == "unavailable":
+                return None
+        return grouped(conn, comp_id, since, seats, count, limit)
+
+    monkeypatch.setattr(db, "_equity_aligned", traced)
+    if interior == "replaced":
+        writer.add_equity(3, [EquityPoint("a", 500, 700.125, 1, 0, 0)])
+    if interior == "different":
+        # Identical counts and boundary timestamps, different interior keys.
+        writer.conn().execute(
+            "UPDATE equity_snapshots SET ts=501 WHERE competition_id=3 AND trader_id='a' AND ts=500")
+        writer.conn().commit()
+    # Any intervening writes must lead to a fresh, verified revision.
+    verify()
+    writer.add_equity(3, [EquityPoint("a", 1442, 999.75, 1, 0, 0)])
+    # Moving the window back forces a rebuild. A replaced key and an
+    # interior hole both need their own exact fallback.
+    verify(since=100, limit=301)
+    calls.clear()
+    writer.add_equity(3, [EquityPoint(seat, 1444, 1001.25, 1, 0, 0) for seat in ("z", "a")])
+    verify(limit=301)
+    assert calls == [(("a", "z"), 722)]
+    calls.clear()
+    writer.add_equity(3, [EquityPoint(seat, 1446, 900.125, 1, 0, 0) for seat in ("z", "a")])
+    verify(limit=301)
+    assert not calls
+    verify(limit=900)

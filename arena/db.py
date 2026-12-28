@@ -889,7 +889,8 @@ class Database:
                 small = [(first, count), *conn.execute(count_rest + " LIMIT ?4", (*args, _EQUITY_BATCH))]
                 if len(small) <= _EQUITY_BATCH and sum(n for _, n in small) <= _EQUITY_KEY_LIMIT:
                     result = _window.read(_equity_cursor(conn), revision, comp_id, since, small,
-                                          max_points, _EQUITY_RANGE, self._equity_positions)
+                                          max_points, _EQUITY_RANGE, self._equity_positions,
+                                          self._equity_aligned)
                     if result is not None:
                         return result
             single = 256 <= count <= _EQUITY_KEY_LIMIT and max_points < count <= 32 * max_points

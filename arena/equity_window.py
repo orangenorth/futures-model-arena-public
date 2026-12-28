@@ -177,25 +177,38 @@ class EquityWindow:
             return None
         return min(ts for _, ts in rows)
 
-    def read(self, cursor, revision, comp_id, since, counts, limit, query, positions):
+    def read(self, cursor, revision, comp_id, since, counts, limit, query, positions, aligned=None):
         dirty = self._dirty_since(cursor, revision, comp_id, since)
         # The reader must see the attested insertion, including when a caller
         # has an open cursor on an earlier WAL snapshot.
         if dirty is None and cursor.execute("SELECT MAX(rowid) FROM equity_snapshots").fetchone()[0] != revision.last_id:
             return None
         start = since if dirty is None else max(since, dirty)
+        # On a full rebuild, reuse the database's checked, unsampled join.
+        # Equal lengths alone do not prove alignment. The helper checks seat
+        # keys and timestamps and reads moved or missing points separately.
+        grouped = None
+        if start == since and aligned is not None and len(counts) > 1:
+            length = counts[0][1]
+            if length and all(n == length for _, n in counts):
+                grouped = aligned(cursor.connection, comp_id, since, [seat for seat, _ in counts], length, length)
+
         numeric = True
         series, selected, indices = {}, {}, {}
         for seat, count in counts:
             if not count:
                 continue
-            points = []
+            if grouped is not None:
+                suffix = grouped[seat]
+            else:
+                suffix = [[ts, eq] for ts, eq in cursor.execute(query, (comp_id, seat, start))]
+            numeric = numeric and type(seat) is str and seat.isascii() and numeric_pairs(suffix)
             if start > since and seat in self.points:
                 old = self.points[seat]
                 points = old[bisect_left(old, [since]):bisect_left(old, [start])]
-            suffix = [[ts, eq] for ts, eq in cursor.execute(query, (comp_id, seat, start))]
-            numeric = numeric and type(seat) is str and seat.isascii() and numeric_pairs(suffix)
-            points.extend(suffix)
+                points.extend(suffix)
+            else:
+                points = suffix
             if len(points) != count:
                 return None
             series[seat] = points
