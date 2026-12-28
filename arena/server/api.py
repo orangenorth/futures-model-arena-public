@@ -22,6 +22,7 @@ from pydantic_core import SchemaSerializer, core_schema
 from ..admission import DEFAULT_LEDGER_FILE, load_ledger_projection
 from ..admission_source_policy import DEFAULT_SOURCE_POLICY_FILE, load_policy_or_none
 from ..engine.loop import Engine, ResetBlocked
+from ..equity_window import EquityWindow, NumericSeries, numeric_pairs
 from ..research_scan import ResearchScanService
 from ..universe import (DEFAULT_UNIVERSE_FILE, DISCLAIMER, CatalogueCache, load_catalogue,
                         load_configured_symbols, verification_status)
@@ -37,6 +38,7 @@ class _EquityCache(threading.local):
     def __init__(self):
         self.version = None
         self.bodies = {}
+        self.window = EquityWindow()
 
     def current(self, conn):
         # A caller's transaction may see uncommitted changes, or an older WAL
@@ -50,6 +52,8 @@ class _EquityCache(threading.local):
             return None
         version = (conn, conn.total_changes, data_version[0])
         if version != self.version:
+            if self.version is not None and self.version[0] is not conn:
+                self.window = EquityWindow()
             self.version = version
             self.bodies.clear()
         return self
@@ -57,6 +61,7 @@ class _EquityCache(threading.local):
     def put(self, key, body: bytes):
         # Enough for the four default views. Never retain large custom queries.
         if len(body) > 256 * 1024:
+            self.window = EquityWindow()
             return
         if len(self.bodies) >= 4:
             self.bodies.pop(next(iter(self.bodies)))
@@ -78,13 +83,11 @@ def _equity_body(series: dict, initial_cash: float) -> bytes:
     # unusual keys, legacy NULL/text cells, exponents and non-finite numbers.
     if type(initial_cash) not in (int, float) or not 1e-4 <= abs(initial_cash) < 1e16:
         return JSONResponse(payload).body
+    if type(series) is NumericSeries:
+        return _EQUITY_ENCODER.to_json(payload)
     for seat, points in series.items():
-        if type(seat) is not str or not seat.isascii():
+        if type(seat) is not str or not seat.isascii() or not numeric_pairs(points):
             return JSONResponse(payload).body
-        for ts, eq in points:
-            if not (type(ts) is float and type(eq) is float
-                    and 1e-4 <= abs(ts) < 1e16 and 1e-4 <= abs(eq) < 1e16):
-                return JSONResponse(payload).body
     return _EQUITY_ENCODER.to_json(payload)
 
 
@@ -206,30 +209,32 @@ def create_app(engine: Engine, web_dir: Path, control_token: Optional[str] = Non
         # not close its reader here because a timed-out public request may still
         # be unwinding on a worker thread.
         research_scan.stop()
+        db.close_equity_monitor()
 
-    @app.middleware("http")
-    async def _refuse_cross_site_writes(request: Request, call_next):
-        """在中间件里按请求方法统一拦截，而不是让每个写接口各自记得调用检查。
+    class WriteGuard:
+        """Check all write routes before dispatch without buffering read responses."""
 
-        单个路由里的一次函数调用只保护它自己：以后新增的写接口（例如盘前研究的触发接口）
-        会默认失去保护，而这类接口往往正是会花钱或改竞赛状态的那种。
-        中间件在路由之外运行，异常处理器不会接管，所以这里直接构造响应，
-        保持与 HTTPException 相同的 {"detail": ...} 形状。
+        def __init__(self, app):
+            self.app = app
 
-        两道判定缺一不可：来源头挡住普通跨站页面，Host 挡住 DNS 重绑定——后者能让攻击者页面
-        拿到一个"同源"的请求上下文，此时来源头全部合法。
-        """
-        if request.method.upper() in WRITE_METHODS:
-            # 三道判定各挡一类攻击，缺一不可：对端地址挡住未开放远程控制时的局域网调用，
-            # 来源头挡住本机其他页面的跨站写请求，Host 挡住 DNS 重绑定——后者能让攻击者页面
-            # 拿到一个"同源"的请求上下文，此时来源头全部合法。
-            if is_remote_peer(request, scfg.host, scfg.allow_remote_control):
-                return JSONResponse(status_code=403, content={"detail": REMOTE_CONTROL_REFUSED})
-            if is_foreign_host(request, hosts):
-                return JSONResponse(status_code=403, content={"detail": FOREIGN_HOST_REFUSED})
-            if is_cross_site(request):
-                return JSONResponse(status_code=403, content={"detail": CROSS_SITE_REFUSED})
-        return await call_next(request)
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http" and scope["method"].upper() in WRITE_METHODS:
+                request = Request(scope, receive)
+                # Preserve peer, Host (DNS rebinding), then browser origin checks.
+                if is_remote_peer(request, scfg.host, scfg.allow_remote_control):
+                    detail = REMOTE_CONTROL_REFUSED
+                elif is_foreign_host(request, hosts):
+                    detail = FOREIGN_HOST_REFUSED
+                elif is_cross_site(request):
+                    detail = CROSS_SITE_REFUSED
+                else:
+                    detail = None
+                if detail is not None:
+                    response = JSONResponse(status_code=403, content={"detail": detail})
+                    return await response(scope, receive, send)
+            await self.app(scope, receive, send)
+
+    app.add_middleware(WriteGuard)
 
     @app.get("/api/state")
     def state():
@@ -243,7 +248,8 @@ def create_app(engine: Engine, web_dir: Path, control_token: Optional[str] = Non
         if cache is not None and key in cache.bodies:
             # Only bytes are shared. Headers and response state belong to this request.
             return Response(cache.bodies[key], media_type="application/json")
-        series = db.equity_series(comp_id, since=since, max_points=max_points, range_sec=range_sec)
+        series = db.equity_series(comp_id, since=since, max_points=max_points, range_sec=range_sec,
+                                  _window=cache.window if cache is not None else None)
         body = _equity_body(series, initial_cash)
         if cache is not None:
             cache.put(key, body)

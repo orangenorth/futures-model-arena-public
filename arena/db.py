@@ -9,10 +9,12 @@ import sqlite3
 import threading
 import time
 from bisect import bisect_right
+from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
+from .equity_window import EquityChanges, EquityWindow
 from .models import Account, Decision, EquityPoint, Position, Trade
 from .research_scan import (
     PUBLIC_SCAN_OUTCOMES,
@@ -452,6 +454,7 @@ class Database:
         self.path = Path(path)
         self._read_only = read_only
         self._local = threading.local()
+        self._equity_changes = EquityChanges.for_file(self.path)
         self._write_lock = threading.RLock()
         if read_only:
             # An export must not create a database or migrate its schema.
@@ -579,7 +582,11 @@ class Database:
             self._local.conn = c
         return c
 
+    def close_equity_monitor(self):
+        self._equity_changes.close()
+
     def close(self):
+        self.close_equity_monitor()
         c = getattr(self._local, "conn", None)
         if c is not None:
             try:
@@ -807,23 +814,50 @@ class Database:
         d["results"] = json.loads(d.pop("results_json") or "[]")
         return d
 
+    @contextmanager
+    def equity_snapshot(self):
+        """Include daily bookkeeping in the chart proof, without changing commits."""
+        if hasattr(self._local, "snapshot_write"):
+            yield
+            return
+        self._local.snapshot_write = None
+        try:
+            yield
+            conn = getattr(self._local, "conn", None)
+            if conn is not None and self._local.snapshot_write is not None:
+                self._equity_changes.committed(conn, self._local.snapshot_write)
+        finally:
+            del self._local.snapshot_write
+
     def add_equity(self, comp_id: int, pts: Iterable[EquityPoint]):
         # executemany 包在显式事务里：连接是 autocommit 模式，否则逐行提交，
         # 中途失败会留下半截快照。_transaction 内部已持有 _write_lock（RLock）。
         with self._transaction() as c:
+            ticket = self._equity_changes.before_write(c)
+            rows = [(comp_id, p.trader_id, p.ts, p.equity, p.cash, p.margin_used, p.unrealized) for p in pts]
             c.executemany(
                 "INSERT OR REPLACE INTO equity_snapshots(competition_id, trader_id, ts, equity, cash, margin_used, unrealized) VALUES (?,?,?,?,?,?,?)",
-                [(comp_id, p.trader_id, p.ts, p.equity, p.cash, p.margin_used, p.unrealized) for p in pts],
+                rows,
             )
+        if ticket is not None:
+            ticket.record(c, len(rows))
+            if hasattr(self._local, "snapshot_write"):
+                self._local.snapshot_write = ticket
+            else:
+                self._equity_changes.committed(c, ticket)
 
     def equity_series(self, comp_id: int, since: float = 0, max_points: int = 2000,
-                      *, range_sec: float = 0) -> Dict[str, List[list]]:
+                      *, range_sec: float = 0, _window: Optional[EquityWindow] = None) -> Dict[str, List[list]]:
         """Sample each seat by row position and always preserve its last point."""
         if max_points < 1:
             raise ValueError("max_points must be positive")
         conn = self.conn()
         # The counts and subsequent seeks must see the same WAL snapshot, even
         # during an engine write. A savepoint also works inside a caller's transaction.
+        # Bracket the first read with the observer. On a race we simply use
+        # the original queries on this same transaction's pinned snapshot.
+        use_window = _window is not None and not conn.in_transaction and 256 <= max_points <= 4096
+        revision = self._equity_changes.snapshot() if use_window else None
         conn.execute("SAVEPOINT chart_read")
         try:
             # The window ends at the last recorded tick, including in replay.
@@ -847,6 +881,17 @@ class Database:
                           "WHERE competition_id=?1 AND trader_id=seats.id AND ts>=?2) "
                           "FROM seats WHERE id>?3")
             args = (comp_id, since, first)
+            # A cold request, an untracked commit or a larger chart keeps the
+            # regular sampling path. Arm one potential update for short views.
+            if (use_window and 256 <= count <= min(4 * max_points, _EQUITY_KEY_LIMIT)
+                    and self._equity_changes.snapshot(arm=True) is revision
+                    and revision is not None and revision.parent is not None):
+                small = [(first, count), *conn.execute(count_rest + " LIMIT ?4", (*args, _EQUITY_BATCH))]
+                if len(small) <= _EQUITY_BATCH and sum(n for _, n in small) <= _EQUITY_KEY_LIMIT:
+                    result = _window.read(_equity_cursor(conn), revision, comp_id, since, small,
+                                          max_points, _EQUITY_RANGE, self._equity_positions)
+                    if result is not None:
+                        return result
             single = 256 <= count <= _EQUITY_KEY_LIMIT and max_points < count <= 32 * max_points
             if single:
                 seats = [first] + [s for (s,) in conn.execute(
@@ -1185,12 +1230,20 @@ class Database:
         return [r["equity"] for r in self._q(
             "SELECT equity FROM equity_snapshots WHERE competition_id=? AND trader_id=? AND ts>=? ORDER BY ts", (comp_id, trader_id, since))]
 
+    def _count_snapshot_metadata(self, cursor):
+        # Only the two fixed single-row upserts below are neutral. Unexpected
+        # writes, including trigger side effects, invalidate the chart proof.
+        write = getattr(self._local, "snapshot_write", None)
+        if write is not None and cursor.rowcount == 1:
+            write.metadata += 1
+
     def upsert_daily(self, comp_id: int, trader_id: str, day: str, start_equity: float, end_equity: float, trades: int, fees: float):
-        self._exec(
+        cursor = self._exec(
             "INSERT INTO daily_summaries(competition_id, trader_id, day, start_equity, end_equity, pnl, trades, fees) VALUES (?,?,?,?,?,?,?,?) "
             "ON CONFLICT(competition_id, trader_id, day) DO UPDATE SET end_equity=excluded.end_equity, pnl=excluded.pnl, trades=excluded.trades, fees=excluded.fees",
             (comp_id, trader_id, day, start_equity, end_equity, end_equity - start_equity, trades, fees),
         )
+        self._count_snapshot_metadata(cursor)
 
     def daily(self, comp_id: int, limit_days: int = 60) -> List[dict]:
         return [dict(r) for r in self._q(
@@ -2126,7 +2179,9 @@ class Database:
         return rows[0]["value"] if rows else default
 
     def kv_set(self, key: str, value: str):
-        self._exec("INSERT INTO kv(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        cursor = self._exec(
+            "INSERT INTO kv(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        self._count_snapshot_metadata(cursor)
 
     # ---------- 本地聚合的行情 bar（CTP） ----------
     def save_md_bars(self, symbol: str, bars: Iterable, keep: int = 5000, bar_seconds: int = 60,
