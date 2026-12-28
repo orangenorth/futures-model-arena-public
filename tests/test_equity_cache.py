@@ -227,3 +227,198 @@ def test_unavailable_data_version_disables_reuse(dashboard):
         assert len(reads) == 2
     finally:
         conn.set_authorizer(None)
+
+
+@pytest.fixture
+def short_chart(dashboard):
+    engine, _, chart, _ = dashboard
+    engine.comp_id = 3
+    db = engine.db
+    with closing(Database(db.path)) as writer:
+        writer.add_equity(3, [EquityPoint(seat, i * 2, 10000.125 + i + j, 1, 0, 0)
+                              for i in range(1, 721) for j, seat in enumerate(("z", "a"))])
+
+        def verify(since=0, limit=300, window=0):
+            # Materialize the entire current sample independently of the
+            # production sampler, including its first-appearance seat order.
+            rows = db.conn().execute(
+                "SELECT trader_id, ts, equity FROM equity_snapshots "
+                "WHERE competition_id=3 ORDER BY ts, trader_id").fetchall()
+            start = max(since, rows[-1][1] - window) if window else since
+            expected = {}
+            for seat, ts, equity in rows:
+                if ts >= start:
+                    expected.setdefault(seat, []).append([ts, equity])
+            for seat, points in expected.items():
+                if len(points) > limit:
+                    step = len(points) / limit
+                    expected[seat] = [points[int(i * step)] for i in range(limit)] + [points[-1]]
+            body = JSONResponse({"series": expected, "initial_cash": engine.initial_cash}).body
+            assert chart(since, limit, window).body == body
+            assert chart(since, limit, window).body == body
+            return body
+
+        verify()
+        writer.add_equity(3, [EquityPoint("z", 1442, 800.5, 1, 0, 0)])
+        verify()
+        yield db, writer, chart, verify
+
+
+def test_short_windows_resample_after_a_verified_write_and_backfill(short_chart):
+    db, writer, _, verify = short_chart
+    queries = []
+    db.conn().set_trace_callback(queries.append)
+    try:
+        writer.add_equity(3, [EquityPoint("z", 1442, 808.125, 1, 0, 0)])
+        assert b"808.125" in verify()
+    finally:
+        db.conn().set_trace_callback(None)
+    assert any("WHERE rowid>" in sql for sql in queries)
+    assert any("ts>=1442" in sql for sql in queries)
+    for seat, ts, value in [("z", 1, 3.5), ("a", 708, -16.25), ("aa", 2, 9.25),
+                            ("a", 1444, 10.5), ("z", 1444, 5.5)]:
+        writer.add_equity(3, [EquityPoint(seat, ts, value, 1, 0, 0)])
+        verify()
+    verify(since=150, limit=400, window=900)
+    writer.add_equity(3, [EquityPoint("a", 1446, -5.125, 1, 0, 0)])
+    verify(since=150, limit=400, window=900)
+    verify(limit=900)
+    verify(since=1440, limit=1)
+    verify()
+
+
+@pytest.mark.parametrize("when", ["before", "after", "between"])
+def test_untracked_sql_cannot_hide_behind_a_known_commit(short_chart, when, monkeypatch):
+    db, writer, _, verify = short_chart
+    with closing(sqlite3.connect(db.path, isolation_level=None)) as external:
+        def edit():
+            # Same rowid, timestamps and point counts. No application write API.
+            external.execute("UPDATE equity_snapshots SET equity=-89.625 "
+                             "WHERE competition_id=3 AND trader_id='a' AND ts=2")
+
+        if when == "before":
+            edit()
+        elif when == "between":
+            original = writer._equity_changes.committed
+
+            def interleaved(*args):
+                edit()
+                return original(*args)
+
+            monkeypatch.setattr(writer._equity_changes, "committed", interleaved)
+        writer.add_equity(3, [EquityPoint("a", 1444, 21.75, 1, 0, 0)])
+        if when == "after":
+            edit()
+        body = verify()
+        assert b"-89.625" in body and b"21.75" in body
+
+
+def test_legacy_cells_duplicate_keys_and_trigger_side_effects(short_chart):
+    db, writer, _, verify = short_chart
+    writer.add_equity(3, [EquityPoint("z", 1444, value, 1, 0, 0) for value in (1.0, -3.25)])
+    assert b"-3.25" in verify()
+    for value in (0, 1e-7, 1e19, "unknown", 30.125):
+        writer.add_equity(3, [EquityPoint("z", 1446, value, 1, 0, 0)])
+        verify()
+    writer.conn().execute(
+        "CREATE TEMP TRIGGER adjust AFTER INSERT ON equity_snapshots BEGIN "
+        "UPDATE equity_snapshots SET equity=33.875 WHERE competition_id=3 AND ts=2; END")
+    writer.add_equity(3, [EquityPoint("z", 1448, 5.25, 1, 0, 0)])
+    assert b"33.875" in verify()
+    writer.conn().execute("DROP TRIGGER adjust")
+    db.conn().execute("DELETE FROM equity_snapshots WHERE competition_id=3 AND ts=4")
+    verify()
+    db.conn().execute("UPDATE equity_snapshots SET rowid=9223372036854775807 "
+                      "WHERE competition_id=3 AND trader_id='z' AND ts=8")
+    writer.add_equity(3, [EquityPoint("a", 1450, 12.75, 1, 0, 0)])
+    verify()
+
+
+def test_short_window_does_not_mix_snapshots_during_refresh(short_chart, monkeypatch):
+    db, writer, chart, verify = short_chart
+    before = verify(window=1200)
+    writer.add_equity(3, [EquityPoint("z", 1442, 987.125, 1, 0, 0)])
+    latest = db.equity_latest_ts
+    called = []
+
+    def race(comp_id):
+        time = latest(comp_id)
+        if not called:
+            called.append(True)
+            writer.add_equity(3, [EquityPoint("a", 1444, -633.125, 1, 0, 0)])
+        return time
+
+    monkeypatch.setattr(db, "equity_latest_ts", race)
+    pinned = chart(limit=300, window=1200).body
+    assert before != pinned and b"987.125" in pinned and b"-633.125" not in pinned
+    assert b"-633.125" in verify(window=1200)
+    assert not db.conn().in_transaction
+
+
+def test_failed_writes_uncommitted_data_and_unavailable_monitor(short_chart, monkeypatch):
+    db, writer, chart, verify = short_chart
+    before = verify()
+    with pytest.raises(sqlite3.IntegrityError):
+        writer.add_equity(3, [EquityPoint("z", 1444, 8.125, 1, 0, 0),
+                              EquityPoint("a", 1444, None, 1, 0, 0)])
+    assert verify() == before
+    conn = db.conn()
+    conn.execute("BEGIN")
+    try:
+        conn.execute("UPDATE equity_snapshots SET equity=-123.875 WHERE competition_id=3 AND ts=2")
+        assert b"-123.875" in chart(limit=300).body
+    finally:
+        conn.rollback()
+    assert verify() == before
+    db.close_equity_monitor()
+
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError("observer unavailable")
+
+    monkeypatch.setattr(sqlite3, "connect", unavailable)
+    writer.add_equity(3, [EquityPoint("a", 1444, 54.375, 1, 0, 0)])
+    assert b"54.375" in verify()
+
+
+def test_daily_bookkeeping_preserves_commit_boundaries_and_checks_triggers(short_chart):
+    db, writer, _, verify = short_chart
+    queries = []
+    db.conn().set_trace_callback(queries.append)
+    try:
+        with writer.equity_snapshot():
+            writer.add_equity(3, [EquityPoint("a", 1444, 30.375, 1, 0, 0)])
+            assert db.equity_latest_ts(3) == 1444
+            writer.upsert_daily(3, "a", "2025-03-01", 1000, 1100, 1, 0)
+            assert db.daily(3)[0]["end_equity"] == 1100
+            writer.kv_set("snapshot_test", "one")
+        assert b"30.375" in verify()
+    finally:
+        db.conn().set_trace_callback(None)
+    assert any("WHERE rowid>" in sql for sql in queries)
+    writer.conn().execute(
+        "CREATE TEMP TRIGGER amend AFTER UPDATE ON kv BEGIN "
+        "UPDATE equity_snapshots SET equity=-54.625 WHERE competition_id=3 AND ts=2; END")
+    with writer.equity_snapshot():
+        writer.add_equity(3, [EquityPoint("a", 1446, 1100.75, 1, 0, 0)])
+        writer.kv_set("snapshot_test", "two")
+    assert b"-54.625" in verify()
+    with pytest.raises(RuntimeError, match="bookkeeping failed"):
+        with writer.equity_snapshot():
+            writer.add_equity(3, [EquityPoint("z", 1448, 40.875, 1, 0, 0)])
+            raise RuntimeError("bookkeeping failed")
+    assert b"40.875" in verify()
+    assert not writer.conn().in_transaction
+
+
+def test_multiple_commits_and_reader_reopen_discard_the_prefix(short_chart):
+    db, writer, _, verify = short_chart
+    writer.add_equity(3, [EquityPoint("a", 2, -94.125, 1, 0, 0)])
+    writer.add_equity(3, [EquityPoint("a", 1444, 56.375, 1, 0, 0)])
+    body = verify()
+    assert b"-94.125" in body and b"56.375" in body
+    db.close()
+    assert db._equity_changes.observer is None
+    assert verify() == body
+    writer.add_equity(3, [EquityPoint("z", 1446, -18.375, 1, 0, 0)])
+    assert b"-18.375" in verify()
+    assert writer.conn().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0

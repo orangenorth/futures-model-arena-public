@@ -3058,8 +3058,9 @@ class Engine:
                 eq = acc.equity(self.prices, self.specs)
                 pts.append(EquityPoint(tid, now, eq, acc.cash, acc.margin_used(), acc.unrealized(self.prices, self.specs)))
                 acc.peak_equity = max(acc.peak_equity, eq)
-            self.db.add_equity(self.comp_id, pts)
-            self._update_daily(now)
+            with self.db.equity_snapshot():
+                self.db.add_equity(self.comp_id, pts)
+                self._update_daily(now)
             self._recompute_metrics()
 
     def _update_daily(self, now: float):
