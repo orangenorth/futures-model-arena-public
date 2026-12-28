@@ -91,11 +91,11 @@ class EquityChanges:
             self.revision = Revision(object()) if version is not None else None
         return self.revision
 
-    def snapshot(self, *, arm=False):
+    def snapshot(self, *, arm=False, start=False):
         with self.lock:
             try:
                 if self.observer is None:
-                    if not arm:
+                    if not (arm or start):
                         return None
                     self.observer = sqlite3.connect(
                         self.path.as_uri() + "?mode=ro", uri=True, timeout=0,
@@ -164,12 +164,66 @@ def _numeric_column(values):
     return True
 
 
+class DeferredRows:
+    """Keep only SQLite keys for unselected ordinals until a verified append."""
+
+    def __init__(self):
+        self.keys = None
+
+    def capture(self, ids, targets, offsets):
+        # ids are the complete, ordered rowids of the first seat. The caller
+        # has compared all other seats' normalized keys, including hidden rows.
+        visible = set(targets)
+        missing = [i for i in range(len(ids)) if i not in visible]
+        self.keys = "[" + ",".join(ids[i] for i in missing) + "]"
+        self.offsets = offsets
+        self.visible = targets
+        self.missing = missing
+
+    def check(self, values):
+        if self.keys is not None and not _numeric_column(values):
+            self.keys = None
+
+    def expand(self, cursor, comp_id, since, sample, join):
+        # In the same read transaction, fetch the unselected points once.
+        # The checked join also detects a missing seat or mismatched timestamp.
+        rows = join(cursor, comp_id, since, self.offsets, self.keys)
+        if len(rows) != len(self.missing):
+            return None
+        stamps = list(map(itemgetter(1), rows))
+        if not _numeric_column(stamps):
+            return None
+        complete = {}
+        for i, seat in enumerate(self.offsets, 2):
+            values = list(map(itemgetter(i), rows))
+            if not _numeric_column(values):
+                return None
+            points = [None] * (len(self.missing) + len(self.visible))
+            for j, point in zip(self.visible, sample[seat], strict=True):
+                points[j] = point
+            for j, ts, value in zip(self.missing, stamps, values, strict=True):
+                points[j] = [ts, value]
+            complete[seat] = points
+        return complete
+
+
 class EquityWindow:
     """One private chart window. Direct series callers always get fresh lists."""
 
     def __init__(self):
         self.revision = None
         self.points = {}
+        self.deferred = None
+
+    def seed(self, revision, comp_id, since, series, deferred):
+        # The sample is a private API result. Ordinary series calls never
+        # share mutable pairs with a future response.
+        if deferred.keys is None or not all(type(k) is str and k.isascii() for k in series):
+            return series
+        self.revision, self.comp_id, self.since = revision, comp_id, since
+        self.points = series
+        self.deferred = deferred if deferred.missing else None
+        return NumericSeries(series)
 
     def _dirty_since(self, cursor, revision, comp_id, since):
         if (self.revision is None or self.revision.token is not revision.parent
@@ -187,8 +241,18 @@ class EquityWindow:
             return None
         return min(ts for _, ts in rows)
 
-    def read(self, cursor, revision, comp_id, since, counts, limit, query, positions, aligned=None):
+    def read(self, cursor, revision, comp_id, since, counts, limit, query, positions, aligned=None, join=None):
         dirty = self._dirty_since(cursor, revision, comp_id, since)
+        previous = self.points
+        if dirty is not None and self.deferred is not None:
+            # A partial history can be expanded only when no old key moved.
+            # Replacements and backfills require a full, verified rebuild.
+            if dirty <= max(points[-1][0] for points in previous.values()):
+                dirty = None
+            else:
+                previous = self.deferred.expand(cursor, comp_id, since, previous, join)
+                if previous is None:
+                    return None
         # The reader must see the attested insertion, including when a caller
         # has an open cursor on an earlier WAL snapshot.
         if dirty is None and cursor.execute("SELECT MAX(rowid) FROM equity_snapshots").fetchone()[0] != revision.last_id:
@@ -215,8 +279,8 @@ class EquityWindow:
                 suffix = [[ts, eq] for ts, eq in cursor.execute(query, (comp_id, seat, start))]
             numeric = (numeric and type(seat) is str and seat.isascii()
                        and (grouped is not None or numeric_pairs(suffix)))
-            if start > since and seat in self.points:
-                old = self.points[seat]
+            if start > since and seat in previous:
+                old = previous[seat]
                 points = old[bisect_left(old, [since]):bisect_left(old, [start])]
                 points.extend(suffix)
             else:
@@ -235,6 +299,6 @@ class EquityWindow:
         ordered = sorted(selected.items(), key=lambda item: item[1][0][0])
         if not numeric:
             return dict(ordered)
-        self.revision = revision
+        self.revision, self.deferred = revision, None
         self.comp_id, self.since, self.points = comp_id, since, series
         return NumericSeries(ordered)

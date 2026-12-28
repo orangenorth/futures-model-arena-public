@@ -244,12 +244,13 @@ def create_app(engine: Engine, web_dir: Path, control_token: Optional[str] = Non
     def equity(since: float = 0, max_points: int = Query(1500, ge=1), range_sec: float = 0):
         comp_id, initial_cash = engine.comp_id, engine.initial_cash
         key = (comp_id, repr(initial_cash), since, max_points, range_sec)
-        cache = equity_cache.current(db.conn())
+        reader, fresh = db.chart_reader()
+        cache = equity_cache.current(reader)
         if cache is not None and key in cache.bodies:
             # Only bytes are shared. Headers and response state belong to this request.
             return Response(cache.bodies[key], media_type="application/json")
         series = db.equity_series(comp_id, since=since, max_points=max_points, range_sec=range_sec,
-                                  _window=cache.window if cache is not None else None)
+                                  _window=cache.window if cache is not None else None, _fresh_reader=fresh)
         body = _equity_body(series, initial_cash)
         if cache is not None:
             cache.put(key, body)
