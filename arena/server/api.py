@@ -22,7 +22,7 @@ from pydantic_core import SchemaSerializer, core_schema
 from ..admission import DEFAULT_LEDGER_FILE, load_ledger_projection
 from ..admission_source_policy import DEFAULT_SOURCE_POLICY_FILE, load_policy_or_none
 from ..engine.loop import Engine, ResetBlocked
-from ..equity_window import EquityWindow, NumericSeries, numeric_pairs
+from ..equity_window import EquityWindow, NumericSeries, NumericTuples, numeric_pairs
 from ..research_scan import ResearchScanService
 from ..universe import (DEFAULT_UNIVERSE_FILE, DISCLAIMER, CatalogueCache, load_catalogue,
                         load_configured_symbols, verification_status)
@@ -68,12 +68,19 @@ class _EquityCache(threading.local):
         self.bodies[key] = body
 
 
-_EQUITY_ENCODER = SchemaSerializer(core_schema.typed_dict_schema({
-    "series": core_schema.typed_dict_field(core_schema.dict_schema(
-        core_schema.str_schema(), core_schema.list_schema(core_schema.list_schema(core_schema.float_schema()))
-    )),
-    "initial_cash": core_schema.typed_dict_field(core_schema.any_schema()),
-}))
+def _series_encoder(pair):
+    return SchemaSerializer(core_schema.typed_dict_schema({
+        "series": core_schema.typed_dict_field(core_schema.dict_schema(
+            core_schema.str_schema(), core_schema.list_schema(pair)
+        )),
+        "initial_cash": core_schema.typed_dict_field(core_schema.any_schema()),
+    }))
+
+
+_EQUITY_ENCODER = _series_encoder(core_schema.list_schema(core_schema.float_schema()))
+# Older pydantic-core versions can still use the original JSON response.
+_WINDOW_ENCODER = (_series_encoder(core_schema.tuple_schema([core_schema.float_schema()] * 2))
+                   if hasattr(core_schema, "tuple_schema") else None)
 
 
 def _equity_body(series: dict, initial_cash: float) -> bytes:
@@ -83,6 +90,8 @@ def _equity_body(series: dict, initial_cash: float) -> bytes:
     # unusual keys, legacy NULL/text cells, exponents and non-finite numbers.
     if type(initial_cash) not in (int, float) or not 1e-4 <= abs(initial_cash) < 1e16:
         return JSONResponse(payload).body
+    if type(series) is NumericTuples:
+        return _WINDOW_ENCODER.to_json(payload) if _WINDOW_ENCODER is not None else JSONResponse(payload).body
     if type(series) is NumericSeries:
         return _EQUITY_ENCODER.to_json(payload)
     for seat, points in series.items():

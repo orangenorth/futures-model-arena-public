@@ -873,6 +873,18 @@ class Database:
                 latest = self.equity_latest_ts(comp_id)
                 if latest is not None:
                     since = max(since, latest - range_sec)
+            # A verified clock gives exact lengths for each seat. Pin this
+            # reader before rechecking the observer, even for the full view.
+            if revision is not None and _window.aligned is not None and not _fresh_reader:
+                if (revision.parent is not None
+                        and conn.execute("SELECT MAX(rowid) FROM equity_snapshots").fetchone()[0] == revision.last_id
+                        and self._equity_changes.snapshot(arm=True) is revision):
+                    advanced = _window.advance(_equity_cursor(conn), revision, comp_id, since, max_points,
+                                               self._equity_positions, _EQUITY_KEY_LIMIT)
+                    if advanced is not None:
+                        return advanced
+                else:
+                    _window.discard_aligned()
             # Count the first seat once. A single bounded index pass gives
             # exact lengths for the others when all their final keys match.
             first, count = conn.execute(
@@ -916,6 +928,13 @@ class Database:
                 if 2 <= len(seats) <= _EQUITY_BATCH:
                     deferred = None
                     if seed is not None and count * len(seats) <= _EQUITY_KEY_LIMIT:
+                        # For near-dense charts, avoid a second join on the
+                        # first refresh. Wider strides retain ordinal keys only.
+                        if len(seats) >= 3 and count <= 2 * max_points:
+                            grouped = self._equity_initial(conn, comp_id, since, seats, count,
+                                                           max_points, seed, _window)
+                            if grouped is not None:
+                                return grouped
                         deferred = DeferredRows()
                         aligned = self._equity_aligned(conn, comp_id, since, seats, count, max_points,
                                                        deferred=deferred)
@@ -1004,6 +1023,35 @@ class Database:
             for i, output in enumerate(outputs):
                 output.append([row[2 * i], row[2 * i + 1]])
             previous = target
+
+    def _equity_initial(self, conn, comp_id, since, seats, count, limit, seed, window):
+        """Try one bounded, dense read before retaining keys for a sparse chart."""
+        cursor = _equity_cursor(conn)
+        # Each successful join identifies one distinct row per seat for
+        # every anchor timestamp. Prove there is no room for extra rows.
+        # The rowid span is an upper bound. If it does not suffice,
+        # seek the first possible excess ordinal on each other seat.
+        low = cursor.execute("SELECT MIN(rowid) FROM equity_snapshots").fetchone()[0]
+        packed = seed.last_id - low + 1 == count * len(seats)
+        edge = ("SELECT rowid FROM equity_snapshots WHERE competition_id=? "
+                "AND trader_id=? AND ts>=? ORDER BY ts LIMIT 1")
+        starts = {}
+        for seat in seats:
+            args = (comp_id, seat, since)
+            row = cursor.execute(edge, args).fetchone()
+            if row is None:
+                return None
+            starts[seat] = row[0]
+            if not packed and seat != seats[0] and cursor.execute(
+                    edge + " OFFSET ?", (*args, count)).fetchone() is not None:
+                return None
+        if max(starts.values()) - min(starts.values()) >= len(seats):
+            return None
+        offsets = {seat: start - starts[seats[0]] for seat, start in starts.items()}
+        rows = self._equity_join(cursor, comp_id, since, offsets, None, strict=True)
+        if len(rows) != count:
+            return None
+        return window.prime(seed, comp_id, since, seats, rows, limit, self._equity_positions)
 
     def _equity_aligned(self, conn: sqlite3.Connection, comp_id: int, since: float,
                         seats: list, count: int, limit: int, *,
@@ -1145,7 +1193,7 @@ class Database:
 
     @staticmethod
     def _equity_join(cursor: sqlite3.Cursor, comp_id: int, since: float, joined: dict,
-                     selected: Optional[str]) -> list:
+                     selected: Optional[str], *, strict=False) -> list:
         # Bind every seat and offset as data. Only bounded alias numbers are
         # interpolated. Even nearby rowids must identify the exact snapshot.
         seats = iter(joined)
@@ -1164,14 +1212,14 @@ class Database:
             params[f"seat{i}"] = seat
             params[f"shift{i}"] = joined[seat]
             value = f"p{i}.equity"
-            if selected is None:
+            if selected is None and not strict:
                 # A replacement may move just one row. Resolve that point
                 # by its timestamp without reading the whole window again.
                 value = (f"COALESCE({value}, (SELECT equity FROM equity_snapshots "
                          f"WHERE competition_id=:cid AND trader_id=:seat{i} AND ts=p0.ts))")
             columns.append(value)
             joins.append(
-                f"LEFT JOIN equity_snapshots AS p{i} ON p{i}.rowid=p0.rowid+:shift{i} "
+                f"{'CROSS' if strict else 'LEFT'} JOIN equity_snapshots AS p{i} ON p{i}.rowid=p0.rowid+:shift{i} "
                 f"AND p{i}.competition_id=:cid AND p{i}.trader_id=:seat{i} AND p{i}.ts=p0.ts"
             )
         query = f"SELECT {', '.join(columns)} FROM {source} {' '.join(joins)} {tail}"

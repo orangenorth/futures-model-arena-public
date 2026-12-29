@@ -623,3 +623,203 @@ def test_append_during_first_gap_read_is_seen_only_by_the_next_request(new_chart
     assert chart(limit=800).body == prior and seen
     assert chart(limit=800).body == expected(800)
     assert not db.conn().in_transaction
+
+
+@pytest.fixture
+def aligned_chart(dashboard):
+    engine, _, chart, reads = dashboard
+    db = engine.db
+    engine.comp_id = 9
+    seats = ("z", "a", "y", "c")
+    with closing(Database(db.path)) as writer:
+        def tick(ts, keys=seats):
+            return [EquityPoint(seat, ts, ts + j + 0.25, 1, 0, 0) for j, seat in enumerate(keys)]
+
+        writer.add_equity(9, [point for i in range(1, 513) for point in tick(2 * i)])
+        db.close()
+
+        def expected(limit=300, since=0):
+            rows = writer.conn().execute(
+                "SELECT trader_id, ts, equity FROM equity_snapshots "
+                "WHERE competition_id=9 AND ts>=? ORDER BY ts, trader_id", (since,))
+            result = {}
+            for seat, ts, value in rows:
+                result.setdefault(seat, []).append([ts, value])
+            for seat, pairs in result.items():
+                if len(pairs) > limit:
+                    step = len(pairs) / limit
+                    result[seat] = [pairs[int(i * step)] for i in range(limit)] + [pairs[-1]]
+            return JSONResponse({"series": result, "initial_cash": engine.initial_cash}).body
+
+        yield db, writer, chart, tick, expected, lambda: reads[-1][1]["_window"]
+
+
+@pytest.mark.parametrize("limit,span", [(256, 0), (413, 0), (512, 0), (600, 640)])
+def test_dense_chart_advances_and_replaces_one_verified_tick(aligned_chart, limit, span):
+    db, writer, chart, tick, expected, window = aligned_chart
+    assert chart(limit=limit, window=span).body == expected(limit, 1024 - span if span else 0)
+    initial = window().aligned
+    assert (initial is not None) == (limit < 512)
+    for ts, seats in [(1026, "czya"), (1026, "aycz"), (1028, "yzac")]:
+        writer.add_equity(9, tick(ts, seats))
+        assert chart(limit=limit, window=span).body == expected(limit, ts - span if span else 0)
+        assert window().aligned is initial
+    # Different limits, widening the window and ordinary callers may not reuse
+    # a narrower sample or expose mutable references to the retained history.
+    got = db.equity_series(9, max_points=800)
+    assert type(got["a"][0]) is list
+    got["a"][0][1] = -1
+    writer.add_equity(9, tick(1030))
+    assert chart(limit=800).body == expected(800)
+    assert not db.conn().in_transaction
+
+
+@pytest.mark.parametrize("edit", ["hole", "extra", "offset", "clock", "legacy"])
+def test_dense_chart_needs_proof_of_hidden_keys_and_values(aligned_chart, edit):
+    _, writer, chart, tick, expected, window = aligned_chart
+    sql = {
+        "hole": "DELETE FROM equity_snapshots WHERE trader_id='a' AND ts=4",
+        "offset": "UPDATE equity_snapshots SET rowid=99999 WHERE trader_id='c' AND ts=4",
+        "clock": "UPDATE equity_snapshots SET ts=5 WHERE trader_id='y' AND ts=4",
+        "legacy": "UPDATE equity_snapshots SET equity='text' WHERE trader_id='y' AND ts=4",
+    }
+    if edit == "extra":
+        writer.add_equity(9, tick(5, "z"))
+    else:
+        writer.conn().execute(sql[edit])
+    assert chart(limit=256).body == expected(256)
+    assert window().aligned is None
+    writer.add_equity(9, tick(1026))
+    assert chart(limit=900).body == expected(900)
+
+
+@pytest.mark.parametrize("edit", ["backfill", "new", "repeated", "separate", "mixed", "untracked",
+                                  "older", "trigger", "irregular", "lower_bound", "gap", "limit"])
+def test_dense_chart_rejects_unproved_appends(aligned_chart, monkeypatch, edit):
+    db, writer, chart, tick, expected, window = aligned_chart
+    if edit == "trigger":
+        writer.conn().execute("CREATE TRIGGER changed AFTER INSERT ON equity_snapshots BEGIN "
+                              "UPDATE equity_snapshots SET equity=-70.25 WHERE ts=4; END")
+    assert chart(limit=300, since=4 if edit == "lower_bound" else 0).body == expected(
+        since=4 if edit == "lower_bound" else 0)
+    saved = window().aligned
+    assert saved is not None
+    if edit == "older":
+        with closing(db.conn().execute("SELECT ts FROM equity_snapshots ORDER BY rowid")) as held:
+            assert held.fetchone() and not db.conn().in_transaction
+            old = expected(301)
+            writer.add_equity(9, tick(1026))
+            assert chart(limit=301).body == old
+    else:
+        if edit == "separate":
+            writer.add_equity(9, tick(1025))
+        if edit == "untracked":
+            writer.conn().execute("UPDATE equity_snapshots SET equity=-70.25 WHERE ts=4")
+        if edit == "gap":
+            writer.conn().execute("UPDATE equity_snapshots SET rowid=99999 WHERE ts=4 AND trader_id='z'")
+        if edit == "limit":
+            monkeypatch.setattr("arena.db._EQUITY_KEY_LIMIT", 2048)
+        rows = tick(1026)
+        if edit == "backfill":
+            rows = tick(256, "aycz")
+        if edit == "new":
+            rows = tick(1026, "zacx")
+        if edit == "repeated":
+            rows = tick(1026, "zzca")
+        if edit == "mixed":
+            rows[-1] = tick(1027, "c")[0]
+        if edit == "irregular":
+            rows[-1] = EquityPoint("c", 1026, "legacy", 1, 0, 0)
+        writer.add_equity(9, rows)
+    assert chart(limit=800).body == expected(800)
+    writer.add_equity(9, tick(1028))
+    assert chart(limit=900).body == expected(900)
+    assert window().aligned is not saved
+
+
+def test_commit_during_dense_refresh_stays_out_of_the_pinned_snapshot(aligned_chart, monkeypatch):
+    _, writer, chart, tick, expected, window = aligned_chart
+    assert chart(limit=300).body == expected()
+    advance = window().advance
+    writer.add_equity(9, tick(1026))
+    before = expected()
+    with monkeypatch.context() as patch:
+        def write_during_read(*args):
+            writer.add_equity(9, tick(1028))
+            return advance(*args)
+
+        patch.setattr(window(), "advance", write_during_read)
+        assert chart(limit=300).body == before
+    assert expected() != before
+    assert chart(limit=300).body == expected()
+
+
+@pytest.mark.parametrize("window_sec", [0, 880])
+def test_packed_chart_rechecks_every_endpoint_across_limit_changes(aligned_chart, window_sec):
+    db, writer, chart, tick, expected, window = aligned_chart
+    # The arrangement is a private SQLite fixture. Keep exactly one contiguous
+    # block of rows to exercise the span proof without any other competition.
+    writer.conn().execute("DELETE FROM equity_snapshots WHERE competition_id <> 9")
+    assert chart(limit=300, window=window_sec).body == expected(300, 1024 - window_sec if window_sec else 0)
+    initial = window().aligned
+    assert initial is not None
+    for index, end in enumerate([1026, 1030, 1030, 1032, 1036, 1040, 1040, 1044]):
+        limit = [256, 270, 700, 4096][index % 4]
+        writer.add_equity(9, tick(end, "ayzc" if index % 2 else "zyca"))
+        assert chart(limit=limit, window=window_sec).body == expected(limit, end - window_sec if window_sec else 0)
+        assert window().aligned is initial
+        assert not db.conn().in_transaction
+
+
+def test_dense_chart_keeps_matching_ordinals_after_a_long_time_gap(aligned_chart):
+    _, writer, chart, tick, expected, window = aligned_chart
+    assert chart(limit=300).body == expected()
+    initial = window().aligned
+    assert initial is not None
+    writer.add_equity(9, tick(5000))
+    assert chart(limit=300, window=60).body == expected(300, 4940)
+    assert window().aligned is initial
+    writer.add_equity(9, tick(5001))
+    assert chart(limit=300, window=60).body == expected(300, 4941)
+    assert chart(limit=300, window=0).body == expected(300)
+    assert window().aligned is not initial
+
+
+@pytest.mark.parametrize("edit", ["replace_old", "external_append", "other_competition"])
+def test_unobserved_commit_before_snapshot_prevents_reuse(aligned_chart, monkeypatch, edit):
+    db, writer, chart, tick, expected, window = aligned_chart
+    assert chart(limit=300).body == expected()
+    initial = window().aligned
+    assert initial is not None
+    writer.add_equity(9, tick(1026))
+    original = db._equity_changes.snapshot
+    changed = False
+
+    def race(**kwargs):
+        nonlocal changed
+        revision = original(**kwargs)
+        if not changed:
+            changed = True
+            if edit == "replace_old":
+                writer.conn().execute("UPDATE equity_snapshots SET equity=-31.5 WHERE ts=2")
+            else:
+                writer.add_equity(9 if edit == "external_append" else 42, tick(1028))
+        return revision
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db._equity_changes, "snapshot", race)
+        actual = chart(limit=300).body
+    assert changed and actual == expected()
+    writer.add_equity(9, tick(1030))
+    assert chart(limit=700).body == expected(700)
+    assert window().aligned is not initial
+    assert not db.conn().in_transaction
+
+
+def test_numeric_pairs_still_encode_without_tuple_support(aligned_chart, monkeypatch):
+    _, writer, chart, tick, expected, window = aligned_chart
+    monkeypatch.setattr("arena.server.api._WINDOW_ENCODER", None)
+    assert chart(limit=300).body == expected()
+    assert window().aligned is not None
+    writer.add_equity(9, tick(1026))
+    assert chart(limit=300).body == expected()
