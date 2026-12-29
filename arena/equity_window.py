@@ -207,13 +207,89 @@ class DeferredRows:
         return complete
 
 
+class NumericTuples(dict):
+    """Private request-local immutable pairs for the chart serializer."""
+
+
+class _AlignedHistory:
+    """Bounded snapshot rows with one verified clock for every seat."""
+
+    def __init__(self, seats, rows):
+        self.seats = tuple(seats)
+        self.rows = rows
+
+    def sample(self, limit, positions):
+        rows = self.rows
+        if len(rows) > limit:
+            rows = itemgetter(*positions(len(rows), limit))(rows)
+        return NumericTuples({seat: list(map(itemgetter(0, i), rows))
+                              for i, seat in enumerate(self.seats, 1)})
+
+    def advance(self, cursor, previous, revision, comp_id, since, bound):
+        # Only a single, fully aligned tick may extend or replace the endpoint.
+        # Check the new keys in the reader's snapshot even after writer attestation:
+        # an older implicit WAL transaction may still be held by a live cursor.
+        n = len(self.seats)
+        if revision.inserted != n or revision.last_id != previous.last_id + n:
+            return False
+        rows = cursor.execute(
+            "SELECT rowid, competition_id, trader_id, ts, equity FROM equity_snapshots "
+            "WHERE rowid>? ORDER BY rowid LIMIT ?", (previous.last_id, n + 1)
+        ).fetchall()
+        if len(rows) != n or rows[-1][0] != revision.last_id:
+            return False
+        previous_end = self.rows[-1][0]
+        end = rows[0][3]
+        if not _numeric_column((end,)) or end < previous_end or end < since:
+            return False
+        values = {seat: value for _, cid, seat, ts, value in rows
+                  if cid == comp_id and ts == end and type(ts) is float}
+        if values.keys() != set(self.seats) or not _numeric_column(values.values()):
+            return False
+        first = bisect_left(self.rows, (since,))
+        last = len(self.rows) - (end == previous_end)
+        if (last - first + 1) * n > bound:
+            return False
+        tick = (end, *(values[seat] for seat in self.seats))
+        if first:
+            del self.rows[:first]
+        if end == previous_end:
+            self.rows[-1] = tick
+        else:
+            self.rows.append(tick)
+        return True
+
+
 class EquityWindow:
     """One private chart window. Direct series callers always get fresh lists."""
 
     def __init__(self):
-        self.revision = None
+        self.aligned = self.revision = None
         self.points = {}
         self.deferred = None
+
+    def prime(self, revision, comp_id, since, seats, rows, limit, positions):
+        if not all(type(seat) is str and seat.isascii() for seat in seats):
+            return None
+        from itertools import chain
+        if not _numeric_column(chain.from_iterable(rows)):
+            return None
+        chart = _AlignedHistory(seats, rows)
+        self.revision, self.comp_id, self.since = revision, comp_id, since
+        self.aligned, self.points, self.deferred = chart, {}, None
+        return chart.sample(limit, positions)
+
+    def discard_aligned(self):
+        self.aligned = self.revision = None
+
+    def advance(self, cursor, revision, comp_id, since, limit, positions, bound):
+        chart, previous = self.aligned, self.revision
+        self.discard_aligned()
+        if (revision.parent is previous.token and self.comp_id == comp_id and since >= self.since
+                and chart.advance(cursor, previous, revision, comp_id, since, bound)):
+            self.revision, self.since, self.aligned = revision, since, chart
+            return chart.sample(limit, positions)
+        return None
 
     def seed(self, revision, comp_id, since, series, deferred):
         # The sample is a private API result. Ordinary series calls never
@@ -221,6 +297,7 @@ class EquityWindow:
         if deferred.keys is None or not all(type(k) is str and k.isascii() for k in series):
             return series
         self.revision, self.comp_id, self.since = revision, comp_id, since
+        self.aligned = None
         self.points = series
         self.deferred = deferred if deferred.missing else None
         return NumericSeries(series)
@@ -242,6 +319,8 @@ class EquityWindow:
         return min(ts for _, ts in rows)
 
     def read(self, cursor, revision, comp_id, since, counts, limit, query, positions, aligned=None, join=None):
+        if self.aligned is not None:
+            self.discard_aligned()
         dirty = self._dirty_since(cursor, revision, comp_id, since)
         previous = self.points
         if dirty is not None and self.deferred is not None:
